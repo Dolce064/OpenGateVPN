@@ -20,6 +20,11 @@ import com.payaq.opengatevpn.data.vpn.VpnManager
 import de.blinkt.openvpn.core.ConnectionStatus
 import de.blinkt.openvpn.core.VpnStatus
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.CancellationException
+import com.payaq.opengatevpn.data.quality.QualityRepository
+import com.payaq.opengatevpn.data.quality.NetworkQuality
+import com.payaq.opengatevpn.data.quality.ConfigIdentity
+import com.payaq.opengatevpn.data.quality.AttemptTicket
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
@@ -62,6 +67,63 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
 
     private val repository = VpnRepository()
     val vpnManager = VpnManager(application)
+    private val quality = QualityRepository(application)
+    private val appContext = application
+    private var verificationJob: Job? = null
+    var showFailedServers by mutableStateOf(false)
+
+    private fun recordResult(ticket: AttemptTicket, result: String, reason: String, elapsed: Long) {
+        val server = (listOfNotNull(selectedServer) + fullServers).firstOrNull {
+            it.openVpnConfigDataBase64 == ticket.config
+        } ?: return
+        val key = ConfigIdentity.key(server)
+        viewModelScope.launch {
+            try {
+                quality.record(key, ticket, result, reason, elapsed)
+                val snapshot = fullServers
+                val ranked = quality.rank(snapshot, ticket.network.type)
+                if (snapshot === fullServers) displayServers = ranked
+            } catch (e: CancellationException) { throw e }
+            catch (e: Exception) { addLog("QUALITY", "History unavailable: " + e.javaClass.simpleName) }
+        }
+    }
+
+    private fun finishFailed(reason: String, attributable: Boolean) {
+        val ticket = vpnManager.takeAttempt() ?: return
+        val result = if (attributable && NetworkQuality.stillUsable(appContext, ticket.network))
+            "FAILURE" else "UNKNOWN"
+        val elapsed = ticket.elapsed()
+        addLog("TIMING", "Attempt ended after ${elapsed}ms: $reason ($result)")
+        recordResult(ticket, result, reason, elapsed)
+    }
+
+    private fun verifyConnectedAttempt() {
+        val ticket = vpnManager.takeAttempt() ?: return
+        addLog("TIMING", "Tunnel established in ${ticket.elapsed()}ms (checking internet)")
+        verificationJob?.cancel()
+        verificationJob = viewModelScope.launch {
+            var result = NetworkQuality.verify(appContext)
+            if (result.reason == "App outside VPN or tunnel not yet visible") {
+                delay(350)
+                result = NetworkQuality.verify(appContext)
+            }
+            if (connectionState != ConnectionState.CONNECTED) return@launch
+            val elapsed = ticket.elapsed()
+            addLog("VERIFY", "${result.reason} · ${elapsed}ms")
+            recordResult(ticket, result.result, result.reason, elapsed)
+        }
+    }
+
+    private suspend fun rankedServers(servers: List<VpnServer>): List<VpnServerDisplay> = try {
+        quality.rank(servers, NetworkQuality.snapshot(appContext).type)
+    } catch (e: CancellationException) { throw e }
+    catch (e: Exception) {
+        addLog("QUALITY", "Ranking unavailable: " + e.javaClass.simpleName)
+        servers.map { it.toDisplay() }.sortedByDescending { it.overallRankScore }
+    }
+
+    private fun topCandidate(): VpnServer? =
+        displayServers.firstOrNull { it.verificationState != "FAILED" }?.let { serverLookup[it.ip] }
 
     // ── UI State ────────────────────────────────────────────────────────────────
     var vpnStatus by mutableStateOf("Searching best servers...")
@@ -153,7 +215,7 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
                         server.ip.contains(query, ignoreCase = true)
             }
             val matchesCountry = selectedCountryFilter?.let { it == server.countryLong } ?: true
-            (!residentialOnly || server.isResidential) && matchesQuery && matchesCountry
+            (showFailedServers || server.verificationState != "FAILED") && (!residentialOnly || server.isResidential) && matchesQuery && matchesCountry
         }
         if (residentialOnly) {
             return@derivedStateOf list.sortedWith(
@@ -199,9 +261,9 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
                         server.hostName.contains(q, ignoreCase = true)
             }
         }
-        val ranked = list.sortedByDescending { it.overallRankScore }
+        val ranked = list.filter { it.verificationState != "FAILED" }.sortedByDescending { it.overallRankScore }
         // Keep the top-ranked node first so it stays tagged BEST SERVER.
-        val bestIp = displayServers.maxByOrNull { it.overallRankScore }?.ip
+        val bestIp = displayServers.filter { it.verificationState != "FAILED" }.maxByOrNull { it.overallRankScore }?.ip
         if (bestIp == null || ranked.firstOrNull()?.ip == bestIp) {
             ranked
         } else {
@@ -211,7 +273,7 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
 
     /** IP of the top-ranked node in the directory. */
     val bestServerIp: String?
-        get() = displayServers.maxByOrNull { it.overallRankScore }?.ip
+        get() = displayServers.filter { it.verificationState != "FAILED" }.maxByOrNull { it.overallRankScore }?.ip
 
     /** System timestamp (ms) when the current connection was established. 0 if not connected. */
     var connectionStartTime by mutableLongStateOf(0L)
@@ -269,6 +331,7 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
     /** Single choke point for every state write; owns per-state side effects. */
     private fun transitionTo(newState: ConnectionState, reason: String) {
         val changed = connectionState != newState
+        if (newState != ConnectionState.CONNECTED) verificationJob?.cancel()
         connectionState = newState
         when (newState) {
             ConnectionState.CONNECTED -> {
@@ -330,7 +393,7 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
 
     /** Terminal failure: kill the process, surface honest diagnostics, stop everything. */
     private fun failConnection(headline: String, detail: String, logLine: String) {
-        vpnManager.finishAttempt()?.let { addLog("TIMING", "Attempt ended after ${it}ms: $headline") }
+        finishFailed(headline, false)
         connectionWatchdogJob?.cancel()
         retryJob?.cancel()
         switchLaunchJob?.cancel()
@@ -355,7 +418,7 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
      * volunteer nodes flap, and one bad moment shouldn't look like "server down".
      */
     private fun scheduleConnectRetry(headline: String, detail: String, dropLogLine: String) {
-        vpnManager.finishAttempt()?.let { addLog("TIMING", "Attempt failed after ${it}ms: $headline") }
+        finishFailed(headline, true)
         val config = bestServerConfig
         if (config == null || connectAttempts >= MAX_CONNECT_ATTEMPTS) {
             failConnection(
@@ -423,9 +486,10 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
                     vpnManager.stopVpn()
                     return
                 }
-                vpnManager.finishAttempt()?.let { addLog("TIMING", "Tunnel established in ${it}ms (internet not yet verified)") }
+                // Probe only a newly launched attempt; reattached sessions have no ticket.
                 val wasRetrying = connectAttempts > 0 || activeIntent == ConnectionIntent.AUTO_RETRY
                 transitionTo(ConnectionState.CONNECTED, "handshake complete ($state)")
+                verifyConnectedAttempt()
                 vpnStatus = "Connected · ${selectedServer?.countryLong ?: "Gateway"}"
                 addLog(
                     "CONNECTED",
@@ -581,20 +645,40 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
             isRefreshing = true
             try {
                 val startTime = System.currentTimeMillis()
+                if (isColdStart && !isTunnelActive) {
+                    val cached = try { quality.cached() }
+                    catch (e: CancellationException) { throw e }
+                    catch (_: Exception) { emptyList() }
+                    if (cached.isNotEmpty() && gen == loadGeneration) {
+                        applyFetchedServers(VpnGateResult.Success(cached), 0, false)
+                        addLog("CACHE", "Showing saved directory while refreshing")
+                    }
+                }
                 val result = repository.getServers()
                 val fetchDurationMs = System.currentTimeMillis() - startTime
-
-                // For cold start, allow at least 1200ms so the vector splash animation is smooth
-                if (isColdStart) {
-                    val elapsed = System.currentTimeMillis() - startTime
-                    if (elapsed < 1200L) delay(1200L - elapsed)
-                }
 
                 if (gen != loadGeneration) return@launch // a newer refresh superseded this one
                 isRefreshing = false
 
                 when (result) {
-                    is VpnGateResult.Success -> applyFetchedServers(result, fetchDurationMs, isTunnelActive)
+                    is VpnGateResult.Success -> {
+                        val valid = quality.validate(result.servers)
+                        if (gen != loadGeneration) return@launch
+                        if (valid.isNotEmpty()) {
+                            try { quality.cache(valid) }
+                            catch (e: CancellationException) { throw e }
+                            catch (e: Exception) { addLog("CACHE", "Save failed: " + e.javaClass.simpleName) }
+                            val tunnelNow = connectionState in listOf(ConnectionState.CONNECTED,
+                                ConnectionState.CONNECTING, ConnectionState.RECONNECTING, ConnectionState.PAUSED)
+                            applyFetchedServers(VpnGateResult.Success(valid, result.duplicatesRemoved),
+                                fetchDurationMs, tunnelNow)
+                        } else {
+                            lastLoadError = "No valid configurations in refreshed directory"
+                            if (displayServers.isEmpty() && connectionState == ConnectionState.SEARCHING_NODES)
+                                transitionTo(ConnectionState.ERROR, "no valid configurations")
+                            addLog("ERROR", "Directory has no usable configurations; kept existing cache")
+                        }
+                    }
                     is VpnGateResult.EmptyFeed -> {
                         lastLoadError = "Directory reachable but contained no usable servers"
                         if (!isTunnelActive && connectionState == ConnectionState.SEARCHING_NODES) {
@@ -629,7 +713,7 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    private fun applyFetchedServers(
+    private suspend fun applyFetchedServers(
         result: VpnGateResult.Success,
         fetchDurationMs: Long,
         isTunnelActive: Boolean
@@ -638,7 +722,7 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
         val fetched = result.servers
         fullServers = fetched.distinctBy { it.ip } // defensive: LazyColumn keys are IPs
         serverLookup = fullServers.associateBy { it.ip }
-        displayServers = fullServers.map { it.toDisplay() }
+        displayServers = rankedServers(fullServers)
 
         val currentActiveIp = selectedServer?.ip
         val currentInFetched = currentActiveIp?.let { serverLookup[it] }
@@ -655,16 +739,15 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
                         "(${result.duplicatesRemoved} duplicate rows skipped). Active tunnel preserved."
             )
         } else {
-            if (selectedServer == null || currentInFetched == null) {
-                val best = fetched.maxByOrNull { it.score } ?: fetched.first()
+            if (selectedServer == null || currentInFetched == null || isAutoSelectedBest) {
+                val best = topCandidate()
                 selectedServer = best
-                bestServerConfig = best.openVpnConfigDataBase64
+                bestServerConfig = best?.openVpnConfigDataBase64
                 isAutoSelectedBest = true
             } else {
                 selectedServer = currentInFetched
                 bestServerConfig = currentInFetched.openVpnConfigDataBase64
-                val topScore = fetched.maxOfOrNull { it.score } ?: 0L
-                isAutoSelectedBest = (selectedServer?.score == topScore)
+                isAutoSelectedBest = (currentInFetched.ip == topCandidate()?.ip)
             }
             // A successful fetch resolves both the initial search and a prior
             // fetch-error state (e.g. the Servers-tab retry path).
@@ -712,8 +795,7 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
     fun selectServer(server: VpnServer) {
         selectedServer = server
         bestServerConfig = server.openVpnConfigDataBase64
-        val topScore = fullServers.maxOfOrNull { it.score } ?: 0L
-        isAutoSelectedBest = (server.score == topScore)
+        isAutoSelectedBest = (server.ip == topCandidate()?.ip)
 
         // Picking a server clears any prior error or paused session bookkeeping.
         if (connectionState == ConnectionState.ERROR) {
@@ -754,6 +836,8 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
         }
 
         val previousIp = selectedServer?.ip ?: "?"
+        vpnManager.takeAttempt()?.let { recordResult(it, "UNKNOWN", "User switched servers", it.elapsed()) }
+        verificationJob?.cancel()
         selectServer(newServer)
 
         if (wasActive) {
@@ -932,6 +1016,8 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
         switchLaunchJob?.cancel()
         connectAttempts = 0
         activeIntent = ConnectionIntent.STOP
+        vpnManager.takeAttempt()?.let { recordResult(it, "UNKNOWN", "User stopped", it.elapsed()) }
+        verificationJob?.cancel()
         connectionStartTime = 0L
         pausedElapsedSeconds = 0L
         totalSessionMb = 0f
