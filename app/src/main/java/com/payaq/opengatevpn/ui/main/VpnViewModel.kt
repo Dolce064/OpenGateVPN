@@ -466,6 +466,18 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    private val vpnStateListener = object : VpnStatus.StateListener {
+        override fun updateState(state: String?, logmessage: String?, localizedResId: Int,
+                                 level: ConnectionStatus?, intent: android.content.Intent?) {
+            val origin = VpnStatus.smartGateGeneration
+            mainHandler.post {
+                if (origin == VpnStatus.smartGateGeneration)
+                    updateVpnStatus(state, logmessage, level)
+            }
+        }
+        override fun setConnectedVPN(uuid: String?) {}
+    }
+
     init {
         Diagnostics.installCrashRecorder(appContext)
         if (Diagnostics.lastCrash(appContext) != null)
@@ -476,10 +488,13 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
                 .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN).build(), networkCallback)
             networkRegistered = true
         } catch (_: Exception) { }
+        VpnStatus.addStateListener(vpnStateListener)
         loadServers()
     }
 
     override fun onCleared() {
+        VpnStatus.removeStateListener(vpnStateListener)
+        stopTelemetry()
         if (networkRegistered) {
             try { networkManager.unregisterNetworkCallback(networkCallback) } catch (_: Exception) { }
         }
@@ -1296,6 +1311,12 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     companion object {
+        // Application context only. Survives Activity destruction, not process death.
+        // This is an intermediate step toward a service-owned controller.
+        private var processController: VpnViewModel? = null
+        @Synchronized fun forProcess(application: Application): VpnViewModel =
+            processController ?: VpnViewModel(application).also { processController = it }
+
         /** Extra attempts after the first one before surfacing a hard error banner. */
         private const val MAX_CONNECT_ATTEMPTS = RetryPolicy.MAX_ATTEMPTS - 1
 
