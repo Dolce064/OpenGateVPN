@@ -45,23 +45,26 @@ public class OpenVPNThread implements Runnable {
     private OutputStream mOutputStream;
 
     private String[] mArgv;
-    private Process mProcess;
+    private volatile Process mProcess;
     private String mNativeDir;
     private String mTmpDir;
     private OpenVPNService mService;
     private String mDumpPath;
-    private boolean mNoProcessExitStatus = false;
+    private volatile boolean mNoProcessExitStatus = false;
+    private final String generation;
 
     public OpenVPNThread(OpenVPNService service, String[] argv, String nativelibdir, String tmpdir) {
         mArgv = argv;
         mNativeDir = nativelibdir;
         mTmpDir = tmpdir;
         mService = service;
+        generation = VpnStatus.getSmartGateGeneration();
         mStreamFuture = new FutureTask<>(() -> mOutputStream);
     }
 
     public void stopProcess() {
-        mProcess.destroy();
+        Process process = mProcess;
+        if (process != null) process.destroy();
     }
 
     void setReplaceConnection()
@@ -93,7 +96,7 @@ public class OpenVPNThread implements Runnable {
             }
 
             if (!mNoProcessExitStatus)
-                VpnStatus.updateStateString("NOPROCESS", "No process running.", R.string.state_noprocess, ConnectionStatus.LEVEL_NOTCONNECTED);
+                VpnStatus.updateStateForGeneration(generation, "NOPROCESS", "No process running.", R.string.state_noprocess, ConnectionStatus.LEVEL_NOTCONNECTED);
 
             if (mDumpPath != null) {
                 try {
@@ -111,7 +114,7 @@ public class OpenVPNThread implements Runnable {
             }
 
             if (!mNoProcessExitStatus)
-                mService.openvpnStopped();
+                mService.openvpnStopped(this);
             Log.i(TAG, "Exiting");
         }
     }
