@@ -23,6 +23,8 @@ import de.blinkt.openvpn.core.ConnectionStatus
 import de.blinkt.openvpn.core.VpnStatus
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import com.payaq.opengatevpn.data.quality.QualityRepository
 import com.payaq.opengatevpn.data.quality.NetworkQuality
 import com.payaq.opengatevpn.data.quality.ConfigIdentity
@@ -82,6 +84,7 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
     private var launchPending = false
     private val tried = mutableSetOf<String>()
     private val cooldown = mutableMapOf<String, Long>()
+    private val historyLock = Mutex()
 
     private fun startSequence() {
         tried.clear()
@@ -156,10 +159,13 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
         val key = ConfigIdentity.key(server)
         viewModelScope.launch {
             try {
-                quality.record(key, ticket, result, reason, elapsed)
-                val snapshot = fullServers
-                val ranked = quality.rank(snapshot, ticket.network.type)
-                if (snapshot === fullServers) displayServers = ranked
+                historyLock.withLock {
+                    quality.record(key, ticket, result, reason, elapsed)
+                    val snapshot = fullServers
+                    val network = NetworkQuality.snapshot(appContext).type
+                    val ranked = quality.rank(snapshot, if (network == "UNKNOWN") ticket.network.type else network)
+                    if (snapshot === fullServers) displayServers = ranked
+                }
             } catch (e: CancellationException) { throw e }
             catch (e: Exception) { addLog("QUALITY", "History unavailable: " + e.javaClass.simpleName) }
         }
@@ -517,9 +523,8 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     /**
-     * A connection attempt failed (or the tunnel dropped). Retry the same server a
-     * couple of times with visible status before showing the hard error banner —
-     * volunteer nodes flap, and one bad moment shouldn't look like "server down".
+     * Fail over to an untried eligible gateway in the same country, with bounded
+     * time and attempt limits. Never weaken authentication or run parallel tunnels.
      */
     private fun scheduleConnectRetry(headline: String, detail: String, dropLogLine: String) {
         if (!launchPending && connectionState != ConnectionState.CONNECTED) return
@@ -594,8 +599,6 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
      * string matching is used only to classify which error message to display.
      */
     fun updateVpnStatus(state: String?, logMessage: String?, level: ConnectionStatus?) {
-        vpnStatus = "$state : $logMessage"
-
         when (classifyEvent(state, level)) {
             VpnEvent.CONNECTED -> {
                 if (activeIntent == ConnectionIntent.STOP) {
@@ -603,8 +606,9 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
                     vpnManager.stopVpn()
                     return
                 }
-                if (!launchPending && connectionState != ConnectionState.CONNECTED &&
-                    !(connectionState == ConnectionState.RECONNECTING && activeIntent == ConnectionIntent.NONE)) return
+                val reattaching = activeIntent == ConnectionIntent.NONE &&
+                    connectionState in listOf(ConnectionState.SEARCHING_NODES, ConnectionState.RECONNECTING)
+                if (!launchPending && !reattaching && connectionState != ConnectionState.CONNECTED) return
                 if (connectionState == ConnectionState.CONNECTED) return
                 launchPending = false
                 // Probe only a newly launched attempt; reattached sessions have no ticket.
@@ -632,7 +636,6 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
                 // While the switch settle delay is running, NOTHING has been launched
                 // yet — any progress event here belongs to the dying previous session
                 // and must not mark this attempt as started nor cancel the launch.
-                if (switchLaunchJob?.isActive == true && !launchPending) return
                 // This attempt is demonstrably alive — a teardown from now on is
                 // ITS failure, not a previous session's goodbye.
                 attemptSawProgress = true
@@ -1070,7 +1073,7 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
     /** The user denied (or dismissed) the system VPN permission dialog. */
     fun onPermissionDenied() {
         pendingConfig = null
-        if (connectionState == ConnectionState.CONNECTING) {
+        if (connectionState in listOf(ConnectionState.CONNECTING, ConnectionState.RECONNECTING)) {
             failConnection(
                 "Permission Required",
                 "OpenGate needs the Android VPN permission to open an encrypted tunnel. Grant it and try again.",
@@ -1116,6 +1119,10 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
         transitionTo(ConnectionState.RECONNECTING, "user resume")
         vpnStatus = "Reconnecting to ${selectedServer?.countryLong}..."
         addLog("RESUME", "Resuming tunnel → ${selectedServer?.countryLong ?: "?"} (${selectedServer?.ip ?: "?"}) after ${pausedElapsedSeconds}s pause...")
+        if (VpnService.prepare(appContext) != null) {
+            onPermissionDenied()
+            return
+        }
         if (!vpnManager.resumeVpn(bestServerConfig)) {
             // No stored session survived (e.g., process death) — fail honestly now
             // instead of showing RECONNECTING until the watchdog fires.
