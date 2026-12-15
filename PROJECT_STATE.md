@@ -36,3 +36,10 @@
 - Validate available selected apps before launch; keep saved selections intact. Empty include mode is rejected both before launch and during TUN setup, with no fallback to the VPN app. Deleted exclude selections are ignored until reselected/reconnected; actual device behavior still needs testing.
 - Unit tests for routing selection and static backup/signing checks. CI checks the release signing guard in the absence of a key. No claim of device routing or OEM backup verification.
 - Pending: alpha.2 service ownership and generation handling, final config validation, later alpha stages, physical-device and release signing verification.
+
+## v0.5-alpha.2a (internal, partial lifecycle stabilization)
+- Alpha.1 CI completed successfully (run 49665859556); device backup and routing checks remain open.
+- Notification disconnect and system permission revoke now emit explicit stop events; UI controller cancels pending attempts/retries without issuing an extra stop command. Internal disconnect used by switching/retry remains separate.
+- Retain the native process Runnable for replacement handling; scope management socket shutdown to its own instance, remove stale HOLD callbacks, release HOLD using scheduled delay rather than blocking sleep, and shut down the service command thread on destruction.
+- Fix notification's Activity target.
+- This is not complete generation fencing or service-owned connection control. Delayed callbacks, stop during queued startup, notification pause/resume, recovery after Activity destruction, process termination confirmation and process-death behavior still require follow-up. No real device verification claimed.
