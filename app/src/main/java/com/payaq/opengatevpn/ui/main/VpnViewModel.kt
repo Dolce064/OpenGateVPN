@@ -330,6 +330,7 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
 
     /** Terminal failure: kill the process, surface honest diagnostics, stop everything. */
     private fun failConnection(headline: String, detail: String, logLine: String) {
+        vpnManager.finishAttempt()?.let { addLog("TIMING", "Attempt ended after ${it}ms: $headline") }
         connectionWatchdogJob?.cancel()
         retryJob?.cancel()
         switchLaunchJob?.cancel()
@@ -354,6 +355,7 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
      * volunteer nodes flap, and one bad moment shouldn't look like "server down".
      */
     private fun scheduleConnectRetry(headline: String, detail: String, dropLogLine: String) {
+        vpnManager.finishAttempt()?.let { addLog("TIMING", "Attempt failed after ${it}ms: $headline") }
         val config = bestServerConfig
         if (config == null || connectAttempts >= MAX_CONNECT_ATTEMPTS) {
             failConnection(
@@ -421,6 +423,7 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
                     vpnManager.stopVpn()
                     return
                 }
+                vpnManager.finishAttempt()?.let { addLog("TIMING", "Tunnel established in ${it}ms (internet not yet verified)") }
                 val wasRetrying = connectAttempts > 0 || activeIntent == ConnectionIntent.AUTO_RETRY
                 transitionTo(ConnectionState.CONNECTED, "handshake complete ($state)")
                 vpnStatus = "Connected · ${selectedServer?.countryLong ?: "Gateway"}"
