@@ -469,9 +469,9 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
     private val vpnStateListener = object : VpnStatus.StateListener {
         override fun updateState(state: String?, logmessage: String?, localizedResId: Int,
                                  level: ConnectionStatus?, intent: android.content.Intent?) {
-            val origin = VpnStatus.smartGateGeneration
+            val origin = VpnStatus.getLastEventGeneration()
             mainHandler.post {
-                if (origin == VpnStatus.smartGateGeneration)
+                if (origin == VpnStatus.getSmartGateGeneration())
                     updateVpnStatus(state, logmessage, level)
             }
         }
@@ -625,6 +625,10 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
      */
     private fun scheduleConnectRetry(headline: String, detail: String, dropLogLine: String) {
         if (!launchPending && connectionState != ConnectionState.CONNECTED) return
+        if (connectionState == ConnectionState.CONNECTED && sessionTicket == null) {
+            failConnection(headline, detail, "Untracked recovered session ended; reconnect manually.")
+            return
+        }
         val wasConnected = connectionState == ConnectionState.CONNECTED
         if (wasConnected) {
             startSequence()
@@ -1004,17 +1008,18 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
     private fun reconcileWithRunningService() {
         if (reconciledWithRunningService) return
         reconciledWithRunningService = true
-        if (VpnStatus.isVPNActive() &&
+        if (VpnStatus.isSmartGateConnected() &&
             connectionState in listOf(
                 ConnectionState.IDLE,
                 ConnectionState.SEARCHING_NODES,
                 ConnectionState.DISCONNECTED
             )
         ) {
-            attemptLabel = "REATTACHING TO ACTIVE TUNNEL..."
-            transitionTo(ConnectionState.RECONNECTING, "reattaching to resurrected service")
-            vpnStatus = "Reattaching to active tunnel..."
-            addLog("SYSTEM", "Detached VPN service detected — reattaching UI.")
+            selectedServer = null
+            bestServerConfig = null
+            transitionTo(ConnectionState.CONNECTED, "existing tunnel; server identity unknown")
+            vpnStatus = "Existing VPN tunnel · internet unverified"
+            addLog("SYSTEM", "Existing service connected; no restored attempt history.")
         }
     }
 
