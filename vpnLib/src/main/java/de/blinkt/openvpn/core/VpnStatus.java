@@ -220,6 +220,35 @@ public class VpnStatus {
     }
 
 
+    // Each app-launched temporary profile has a fresh UUID. Engine producers retain
+    // their originating UUID; stale producers cannot publish to the shared state bus.
+    private static String smartGateGeneration;
+    public static synchronized void beginSmartGateGeneration(String id) {
+        smartGateGeneration = id;
+    }
+    public static synchronized String getSmartGateGeneration() {
+        return smartGateGeneration;
+    }
+    public static synchronized boolean isSmartGateGeneration(String id) {
+        return id != null && id.equals(smartGateGeneration);
+    }
+    public static synchronized void invalidateSmartGateGeneration() {
+        smartGateGeneration = null;
+    }
+    static synchronized void updateStateForGeneration(String id, String state, String message) {
+        if (isSmartGateGeneration(id)) updateStateString(state, message);
+    }
+    static synchronized void updateStateForGeneration(String id, String state, String message,
+                                                       int resid, ConnectionStatus level) {
+        if (isSmartGateGeneration(id)) updateStateString(state, message, resid, level);
+    }
+    static synchronized void updatePauseForGeneration(String id, OpenVPNManagement.pauseReason reason) {
+        if (isSmartGateGeneration(id)) updateStatePause(reason);
+    }
+    static synchronized void updateBytesForGeneration(String id, long in, long out) {
+        if (isSmartGateGeneration(id)) updateByteCount(in, out);
+    }
+
     public interface LogListener {
         void newLog(LogItem logItem);
     }
