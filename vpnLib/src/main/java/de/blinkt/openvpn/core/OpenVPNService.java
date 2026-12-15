@@ -87,6 +87,7 @@ public class OpenVPNService extends VpnService implements StateListener, Callbac
     public static final String EXTRA_START_REASON = "de.blinkt.openvpn.startReason";
 
     public static final String DISCONNECT_VPN = "de.blinkt.openvpn.DISCONNECT_VPN";
+    public static final String USER_DISCONNECT_VPN = "de.blinkt.openvpn.USER_DISCONNECT_VPN";
     public static final String NOTIFICATION_CHANNEL_BG_ID = "openvpn_bg";
     public static final String NOTIFICATION_CHANNEL_NEWSTATUS_ID = "openvpn_newstat";
     public static final String NOTIFICATION_CHANNEL_USERREQ_ID = "openvpn_userreq";
@@ -280,10 +281,12 @@ public class OpenVPNService extends VpnService implements StateListener, Callbac
     @Override
     public void onRevoke() {
         VpnStatus.logError(R.string.permission_revoked);
-        final OpenVPNManagement managment = mManagement;
-        mCommandHandler.post(() -> managment.stopVPN(false));
-
-        endVpnService();
+        VpnStatus.updateStateString("USER_REVOKED", "", R.string.permission_revoked, ConnectionStatus.LEVEL_NOTCONNECTED);
+        final OpenVPNManagement management = mManagement;
+        mCommandHandler.post(() -> {
+            if (management != null) management.stopVPN(false);
+            endVpnService();
+        });
     }
 
     // Similar to revoke but do not try to stop process
@@ -468,7 +471,7 @@ public class OpenVPNService extends VpnService implements StateListener, Callbac
 
     private void addVpnActionsToNotification(Notification.Builder nbuilder) {
         Intent disconnectVPN = new Intent(this, OpenVPNService.class);
-        disconnectVPN.setAction(DISCONNECT_VPN);
+        disconnectVPN.setAction(USER_DISCONNECT_VPN);
         // Important always keep getService if don't want to missing disconnect feature from notification
         PendingIntent disconnectPendingIntent = PendingIntent.getService(this, 0, disconnectVPN, PendingIntent.FLAG_IMMUTABLE);
 
@@ -505,7 +508,7 @@ public class OpenVPNService extends VpnService implements StateListener, Callbac
 
 
         Intent intent = new Intent();
-        intent.setComponent(new ComponentName(this, getPackageName() + ".activities.MainActivity"));
+        intent.setComponent(new ComponentName(this, getPackageName() + ".MainActivity"));
 
         intent.putExtra("PAGE", "graph");
         intent.addFlags(Intent.FLAG_ACTIVITY_REORDER_TO_FRONT);
@@ -567,7 +570,9 @@ public class OpenVPNService extends VpnService implements StateListener, Callbac
             VpnStatus.addByteCountListener(this);
         }
 
-        if (intent != null && DISCONNECT_VPN.equals(intent.getAction())) {
+        if (intent != null && (DISCONNECT_VPN.equals(intent.getAction()) || USER_DISCONNECT_VPN.equals(intent.getAction()))) {
+            if (USER_DISCONNECT_VPN.equals(intent.getAction()))
+                VpnStatus.updateStateString("USER_STOP", "", R.string.state_noprocess, ConnectionStatus.LEVEL_NOTCONNECTED);
             try {
                 stopVPN(false);
             } catch (RemoteException e) {
@@ -781,6 +786,7 @@ public class OpenVPNService extends VpnService implements StateListener, Callbac
         }
 
         synchronized (mProcessLock) {
+            mOpenVPNThread = processThread;
             mProcessThread = new Thread(processThread, "OpenVPNProcessThread");
             mProcessThread.start();
         }
@@ -811,7 +817,7 @@ public class OpenVPNService extends VpnService implements StateListener, Callbac
     private void stopOldOpenVPNProcess(OpenVPNManagement management,
                                        Runnable mamanagmentThread) {
         if (management != null) {
-            if (mamanagmentThread != null)
+            if (mamanagmentThread instanceof OpenVPNThread)
                 ((OpenVPNThread) mamanagmentThread).setReplaceConnection();
             if (management.stopVPN(true)) {
                 // an old was asked to exit, wait 1s
@@ -868,10 +874,12 @@ public class OpenVPNService extends VpnService implements StateListener, Callbac
     @Override
     public void onDestroy() {
         synchronized (mProcessLock) {
-            if (mProcessThread != null) {
+            if (mProcessThread != null && mManagement != null) {
                 mManagement.stopVPN(true);
             }
         }
+        if (mCommandHandler != null) mCommandHandler.removeCallbacksAndMessages(null);
+        if (mCommandHandlerThread != null) mCommandHandlerThread.quitSafely();
 
         if (mDeviceStateReceiver != null) {
             unregisterDeviceStateReceiver(mDeviceStateReceiver);
@@ -879,7 +887,9 @@ public class OpenVPNService extends VpnService implements StateListener, Callbac
         }
         // Just in case unregister for state
         VpnStatus.removeStateListener(this);
+        VpnStatus.removeByteCountListener(this);
         VpnStatus.flushLog();
+        super.onDestroy();
     }
 
     private static String getTunConfigString(TunConfig tc) {
