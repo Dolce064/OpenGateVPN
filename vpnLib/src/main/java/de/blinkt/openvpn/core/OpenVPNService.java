@@ -289,7 +289,7 @@ public class OpenVPNService extends VpnService implements StateListener, Callbac
         final long command = ++commandGeneration;
         mCommandHandler.post(() -> {
             if (command != commandGeneration || destroyed) return;
-            if (stopCurrentEngine()) endVpnService();
+            if (stopCurrentEngine() && command == commandGeneration && !destroyed) endVpnService();
         });
     }
 
@@ -302,7 +302,7 @@ public class OpenVPNService extends VpnService implements StateListener, Callbac
         final long command = commandGeneration;
         if (mCommandHandler != null) mCommandHandler.post(() -> {
             if (destroyed || command != commandGeneration || source != mOpenVPNThread || mStarting) return;
-            if (stopCurrentEngine()) endVpnService();
+            if (stopCurrentEngine() && command == commandGeneration && !destroyed) endVpnService();
         });
     }
 
@@ -592,7 +592,7 @@ public class OpenVPNService extends VpnService implements StateListener, Callbac
             mIsUserDisconnect = true;
             mCommandHandler.post(() -> {
                 if (destroyed || command != commandGeneration) return;
-                if (stopCurrentEngine()) endVpnService();
+                if (stopCurrentEngine() && command == commandGeneration && !destroyed) endVpnService();
                 else VpnStatus.logError("VPN engine did not terminate within the stop deadline");
             });
             return START_NOT_STICKY;
@@ -830,7 +830,7 @@ public class OpenVPNService extends VpnService implements StateListener, Callbac
                 mProfile.writeConfigFileOutput(this, ((OpenVPNThread) processThread).getOpenVPNStdin());
             } catch (IOException | ExecutionException | InterruptedException e) {
                 VpnStatus.logException("Error generating config file", e);
-                endVpnService();
+                if (stopCurrentEngine() && command == commandGeneration && !destroyed) endVpnService();
                 return;
             }
         }
