@@ -154,14 +154,14 @@ object NetworkQuality {
                     } catch (_: Exception) {
                         // A failed probe is UNKNOWN, not a server rejection.
                     } finally {
-                        connectionRef.getAndSet(null)?.disconnect()
+                        try { connectionRef.getAndSet(null)?.disconnect() } catch (_: Exception) {}
                     }
                     if (cont.isActive) cont.resume(code)
                 }
                 cont.invokeOnCancellation {
                     task.cancel(true)
                     connectionRef.get()?.let { connection ->
-                        try { cleanupWorker.execute { connection.disconnect() } }
+                        try { cleanupWorker.execute { try { connection.disconnect() } catch (_: Exception) {} } }
                         catch (_: RejectedExecutionException) { }
                     }
                 }
