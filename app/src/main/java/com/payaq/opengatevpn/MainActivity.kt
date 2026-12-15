@@ -8,49 +8,22 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.ActivityResult
 import androidx.activity.result.contract.ActivityResultContracts.StartActivityForResult
-import androidx.activity.viewModels
 import com.payaq.opengatevpn.ui.main.MainScreen
 import com.payaq.opengatevpn.ui.main.VpnViewModel
 import com.payaq.opengatevpn.ui.theme.OpenGateVPNTheme
-import de.blinkt.openvpn.core.ConnectionStatus
-import de.blinkt.openvpn.core.VpnStatus
 
 class MainActivity : ComponentActivity() {
 
-    private val viewModel: VpnViewModel by viewModels()
+    private val viewModel: VpnViewModel by lazy { VpnViewModel.forProcess(application) }
 
     private val vpnPermissionLauncher = registerForActivityResult(
         StartActivityForResult(),
         ::handleVpnPermissionResult
     )
 
-    /**
-     * Single field-based listener: registered in [onCreate], removed in [onDestroy].
-     * The previous anonymous-listener-per-onCreate leaked into VpnStatus's static
-     * registry and stacked duplicates across Activity recreations.
-     */
-    private val vpnStateListener = object : VpnStatus.StateListener {
-        override fun updateState(
-            state: String?,
-            logmessage: String?,
-            localizedResId: Int,
-            level: ConnectionStatus?,
-            intent: Intent?
-        ) {
-            runOnUiThread {
-                viewModel.updateVpnStatus(state, logmessage, level)
-            }
-        }
-
-        override fun setConnectedVPN(uuid: String?) {}
-    }
-
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
-
-        // Listen for live OpenVPN status updates and forward them to the ViewModel
-        VpnStatus.addStateListener(vpnStateListener)
 
         setContent {
             OpenGateVPNTheme {
@@ -60,11 +33,6 @@ class MainActivity : ComponentActivity() {
                 )
             }
         }
-    }
-
-    override fun onDestroy() {
-        VpnStatus.removeStateListener(vpnStateListener)
-        super.onDestroy()
     }
 
     private fun handleVpnPermissionResult(result: ActivityResult) {
