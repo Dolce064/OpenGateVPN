@@ -373,7 +373,7 @@ private fun TerminalConsoleBox(
                 } else {
                     items(
                         items = logs,
-                        key = { "${it.timestamp}_${it.event}" }
+                        key = { it.id }
                     ) { log ->
                         TerminalLogLine(log)
                     }
