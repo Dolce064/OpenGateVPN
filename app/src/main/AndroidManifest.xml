@@ -17,7 +17,7 @@
     </queries>
 
     <application
-        android:allowBackup="true"
+        android:allowBackup="false"
         android:extractNativeLibs="true"
         tools:replace="android:extractNativeLibs"
         android:dataExtractionRules="@xml/data_extraction_rules"
