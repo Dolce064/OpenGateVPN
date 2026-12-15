@@ -135,6 +135,8 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
             onPermissionDenied()
             return false
         }
+        if (connectAttempts == 0 && activeIntent in listOf(ConnectionIntent.CONNECT, ConnectionIntent.SWITCH))
+            sequenceStartedMs = SystemClock.elapsedRealtime()
         launchPending = true
         beginAttempt()
         if (!vpnManager.startVpn(config)) {
