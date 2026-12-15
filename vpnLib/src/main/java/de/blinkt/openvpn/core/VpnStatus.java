@@ -226,6 +226,13 @@ public class VpnStatus {
     private static String lastEventGeneration;
     public static synchronized void beginSmartGateGeneration(String id) {
         smartGateGeneration.begin(id);
+        // Clear previous state without replaying it as a new attempt.
+        mLastLevel = ConnectionStatus.LEVEL_NOTCONNECTED;
+        mLaststate = "NOPROCESS";
+        mLaststatemsg = "";
+        mLastStateresid = R.string.state_noprocess;
+        mLastIntent = null;
+        lastEventGeneration = null;
     }
     public static synchronized String getSmartGateGeneration() {
         return smartGateGeneration.current();
