@@ -30,7 +30,15 @@ object NetworkQuality {
     private fun manager(context: Context) = context.getSystemService(ConnectivityManager::class.java)
     fun snapshot(context: Context): NetworkSnapshot {
         val cm = manager(context)
-        val network = cm.activeNetwork
+        val active = cm.activeNetwork
+        val network = if (cm.getNetworkCapabilities(active)?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true) {
+            // A single validated physical network is an inference; ambiguity remains unknown.
+            cm.allNetworks.filter { candidate ->
+                val capabilities = cm.getNetworkCapabilities(candidate)
+                capabilities != null && !capabilities.hasTransport(NetworkCapabilities.TRANSPORT_VPN) &&
+                    capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+            }.singleOrNull()
+        } else active
         val caps = cm.getNetworkCapabilities(network)
         if (network == null || caps == null || caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN))
             return NetworkSnapshot(null, "UNKNOWN", false)
@@ -54,9 +62,17 @@ object NetworkQuality {
         val cm = manager(context)
         val active = cm.activeNetwork
         val caps = cm.getNetworkCapabilities(snapshot.network) ?: return false
-        return (active == snapshot.network || cm.getNetworkCapabilities(active)?.hasTransport(
-            NetworkCapabilities.TRANSPORT_VPN) == true) &&
+        return (active == snapshot.network || this.snapshot(context).network == snapshot.network) &&
             caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+    }
+    fun available(context: Context): Boolean {
+        val cm = manager(context)
+        return cm.allNetworks.any { network ->
+            val caps = cm.getNetworkCapabilities(network)
+            caps != null && !caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN) &&
+                caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+                caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+        }
     }
     /** Only verify through the active VPN network; never silently use ordinary internet. */
     suspend fun verify(context: Context): ProbeResult = withContext(Dispatchers.IO) {
