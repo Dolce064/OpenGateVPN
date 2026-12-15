@@ -681,6 +681,12 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
      * string matching is used only to classify which error message to display.
      */
     fun updateVpnStatus(state: String?, logMessage: String?, level: ConnectionStatus?) {
+        // Service-originated user stop/revoke must cancel the retry chain before any
+        // following process-exit event. Do not send a second stop command.
+        if (state == "USER_STOP" || state == "USER_REVOKED") {
+            stopRequested(if (state == "USER_REVOKED") "VPN permission revoked" else "Stopped from notification", false)
+            return
+        }
         val event = classifyEvent(state, level)
         if ((launchPending || connectionState == ConnectionState.CONNECTED) && event != VpnEvent.OTHER) {
             addLog("ENGINE", "${state.orEmpty().take(48).filter { it.isLetterOrDigit() || it == '_' }} · ${level?.name ?: event.name}")
@@ -1233,26 +1239,32 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
             logIgnored("stop")
             return
         }
+        stopRequested("User stopped", true)
+    }
+
+    private fun stopRequested(reason: String, dispatchStop: Boolean) {
         retryJob?.cancel()
         switchLaunchJob?.cancel()
+        connectionWatchdogJob?.cancel()
         connectAttempts = 0
         activeIntent = ConnectionIntent.STOP
-        vpnManager.takeAttempt()?.let { recordResult(it, "UNKNOWN", "User stopped", it.elapsed()) }
-        endSession("User stopped", false)
+        vpnManager.takeAttempt()?.let { recordResult(it, "UNKNOWN", reason, it.elapsed()) }
+        endSession(reason, false)
         launchPending = false
         pendingConfig = null
         connectionStartTime = 0L
         pausedElapsedSeconds = 0L
         totalSessionMb = 0f
-        vpnManager.stopVpn()
-        transitionTo(ConnectionState.DISCONNECTED, "user stop")
+        if (dispatchStop) vpnManager.stopVpn() else vpnManager.clearActiveConfig()
+        stopTelemetry()
+        transitionTo(ConnectionState.DISCONNECTED, reason)
         if (isAutoSelectedBest) {
             val best = topCandidate()
             selectedServer = best
             bestServerConfig = best?.openVpnConfigDataBase64
         }
         vpnStatus = "Disconnected / Stopped"
-        addLog("STOP", "VPN stopped by user. Tunnel closed, traffic now bypasses OpenGate.")
+        addLog("STOP", "$reason · retry cancelled; service termination requested.")
     }
 
     // ── Telemetry (real tunnel counters — never simulated) ──────────────────────
