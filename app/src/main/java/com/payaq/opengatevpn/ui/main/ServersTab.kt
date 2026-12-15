@@ -200,7 +200,7 @@ fun ServersTabContent(
         ) {
             item {
                 FilterChip(
-                    label = "BEST OVERALL",
+                    label = "SMART RANK",
                     isSelected = viewModel.activeSort == SortCriteria.OVERALL,
                     onClick = { viewModel.setSortCriteria(SortCriteria.OVERALL) }
                 )
@@ -228,9 +228,9 @@ fun ServersTabContent(
             }
             item {
                 FilterChip(
-                    label = "MOST ACTIVE",
-                    isSelected = viewModel.activeSort == SortCriteria.SESSIONS,
-                    onClick = { viewModel.setSortCriteria(SortCriteria.SESSIONS) }
+                    label = "SHOW FAILED",
+                    isSelected = viewModel.showFailedServers,
+                    onClick = { viewModel.showFailedServers = !viewModel.showFailedServers }
                 )
             }
             // Residential-only view: likely home connections first (they attract
@@ -418,7 +418,7 @@ private fun AdvancedServerCard(
                 }
                 Spacer(modifier = Modifier.height(2.dp))
                 Text(
-                    text = server.ip,
+                    text = "${server.ip} · ${server.verificationState.lowercase()} · ${server.successfulAttempts}/${server.successfulAttempts + server.failedAttempts}",
                     style = TechnicalData,
                     color = TextMuted
                 )
@@ -464,12 +464,12 @@ private fun AdvancedServerCard(
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
                     Text(
-                        text = "QUALITY",
+                        text = "RANK POINTS",
                         style = LabelCaps.copy(fontSize = 9.sp),
                         color = TextMuted
                     )
                     Text(
-                        text = "${(server.qualityScore * 100).toInt()}%",
+                        text = "${server.overallRankScore.toInt()}/100",
                         style = LabelCaps.copy(fontSize = 9.sp),
                         color = qualityColor
                     )
@@ -494,7 +494,7 @@ private fun AdvancedServerCard(
             // Score metric
             Column(horizontalAlignment = Alignment.CenterHorizontally) {
                 Text(
-                    text = "SCORE",
+                    text = "API SCORE",
                     style = LabelCaps.copy(fontSize = 9.sp),
                     color = TextMuted
                 )
