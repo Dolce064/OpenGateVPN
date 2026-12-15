@@ -13,8 +13,14 @@ object QualityRanker {
         val successes = relevant.count { it.result == "SUCCESS" }
         val failures = relevant.size - successes
         val last = relevant.firstOrNull()
-        if (last == null) return Rating(35.0 + apiPoints.coerceIn(0.0, 100.0) * 0.3,
-            "UNVERIFIED", 0, 0, 0)
+        val handshake = observations.filter { it.result == "TUNNEL_ONLY" }
+            .maxByOrNull { it.timeMs }
+        val coldPoints = 35.0 + apiPoints.coerceIn(0.0, 100.0) * 0.3
+        if (last == null) {
+            val recentHandshake = handshake != null && now - handshake.timeMs <= DAY
+            return Rating(if (recentHandshake) coldPoints + 5.0 else coldPoints,
+                if (recentHandshake) "TUNNEL_ONLY" else "UNVERIFIED", 0, 0, 0)
+        }
         fun posterior(rows: List<Observation>, prior: Double, strength: Double): Double {
             var success = 0.0
             var total = 0.0
@@ -40,7 +46,18 @@ object QualityRanker {
             mostRelevant.result == "SUCCESS" && age <= DAY -> "VERIFIED"
             else -> "STALE"
         }
-        val points = (70 * overall + 15 * localP + 10 * speedPoints + 5 * apiPoints.coerceIn(0.0,100.0)/100)
+        // Session events are separate from connection outcomes; user stop is not a failure.
+        val sessions = observations.filter { it.result == "SESSION_DROP" || it.result == "SESSION_END" }
+        var stable = 0.0
+        var dropped = 0.0
+        sessions.forEach {
+            val weight = 2.0.pow(-(now - it.timeMs).coerceAtLeast(0L).toDouble() / DAY)
+            if (it.result == "SESSION_DROP" && it.elapsedMs < 120_000L) dropped += weight
+            else if (it.elapsedMs >= 120_000L) stable += weight
+        }
+        val stability = (2.0 + stable) / (4.0 + stable + dropped)
+        val points = (60 * overall + 15 * localP + 10 * speedPoints + 10 * stability +
+            5 * apiPoints.coerceIn(0.0,100.0)/100)
         val freshness = 2.0.pow(-age.toDouble() / DAY)
         val adjusted = (35 + apiPoints.coerceIn(0.0, 100.0)*0.3) * (1-freshness) + points * freshness
         return Rating(if (failed) adjusted.coerceAtMost(25.0) else adjusted.coerceIn(0.0,100.0),
