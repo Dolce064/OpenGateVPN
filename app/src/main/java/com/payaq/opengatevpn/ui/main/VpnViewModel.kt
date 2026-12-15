@@ -170,7 +170,14 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
                     val snapshot = fullServers
                     val network = NetworkQuality.snapshot(appContext).type
                     val ranked = quality.rank(snapshot, if (network == "UNKNOWN") ticket.network.type else network)
-                    if (snapshot === fullServers) displayServers = ranked
+                    if (snapshot === fullServers) {
+                        displayServers = ranked
+                        if (isAutoSelectedBest && connectionState in listOf(ConnectionState.IDLE, ConnectionState.DISCONNECTED)) {
+                            val best = topCandidate()
+                            selectedServer = best
+                            bestServerConfig = best?.openVpnConfigDataBase64
+                        }
+                    }
                 }
             } catch (e: CancellationException) { throw e }
             catch (e: Exception) { addLog("QUALITY", "History unavailable: " + e.javaClass.simpleName) }
@@ -1239,6 +1246,11 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
         totalSessionMb = 0f
         vpnManager.stopVpn()
         transitionTo(ConnectionState.DISCONNECTED, "user stop")
+        if (isAutoSelectedBest) {
+            val best = topCandidate()
+            selectedServer = best
+            bestServerConfig = best?.openVpnConfigDataBase64
+        }
         vpnStatus = "Disconnected / Stopped"
         addLog("STOP", "VPN stopped by user. Tunnel closed, traffic now bypasses OpenGate.")
     }
