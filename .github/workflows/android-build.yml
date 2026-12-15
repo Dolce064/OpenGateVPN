@@ -3,6 +3,9 @@ on:
   push:
     branches: [smartgate-v0.2]
   workflow_dispatch:
+concurrency:
+  group: android-build-${{ github.ref }}
+  cancel-in-progress: true
 permissions:
   contents: read
 jobs:
@@ -21,10 +24,17 @@ jobs:
           packages: platform-tools platforms;android-34 platforms;android-37.0
       - name: Verify SDK
         run: sdkmanager --list_installed
+      - name: Check dependency repository access
+        run: |
+          artifact=org/jetbrains/kotlin/compose-compiler-gradle-plugin/2.2.10/compose-compiler-gradle-plugin-2.2.10.pom
+          for base in https://repo1.maven.org/maven2 https://repo.maven.apache.org/maven2 https://plugins.gradle.org/m2; do
+            echo "Checking $base"
+            curl -L -sS --connect-timeout 10 --max-time 30 -o /dev/null -w 'HTTP %{http_code}\n' "$base/$artifact" || true
+          done
       - name: Build debug APK
         run: |
           chmod +x gradlew
-          ./gradlew --no-daemon --stacktrace testDebugUnitTest assembleDebug
+          ./gradlew --no-daemon --info --stacktrace testDebugUnitTest assembleDebug
       - uses: actions/upload-artifact@v4
         with:
           name: SmartGateVPN-v0.2-debug
