@@ -138,6 +138,7 @@ object ConfigIdentity {
 
 class QualityRepository(private val context: Context) {
     private val store get() = QualityDb.get(context).store()
+    private val validatedKeys = mutableSetOf<String>()
     suspend fun record(key: String, ticket: AttemptTicket, result: String, reason: String, elapsed: Long) =
         withContext(Dispatchers.IO) {
             store.add(QualityDb.Attempt().apply {
@@ -167,7 +168,18 @@ class QualityRepository(private val context: Context) {
             }.sortedByDescending { it.overallRankScore }
         }
     suspend fun validate(servers: List<VpnServer>): List<VpnServer> = withContext(Dispatchers.IO) {
-        servers.distinctBy { ConfigIdentity.key(it) }.filter { ConfigIdentity.valid(it.openVpnConfigDataBase64) }
+        // Config identity includes the exact decoded configuration hash. Cache only
+        // positive validation for configs already accepted in this process.
+        servers.distinctBy { ConfigIdentity.key(it) }.filter { server ->
+            val key = ConfigIdentity.key(server)
+            synchronized(validatedKeys) { key in validatedKeys } ||
+                ConfigIdentity.valid(server.openVpnConfigDataBase64).also { valid ->
+                    if (valid) synchronized(validatedKeys) {
+                        if (validatedKeys.size >= 1024) validatedKeys.clear()
+                        validatedKeys.add(key)
+                    }
+                }
+        }
     }
     suspend fun cache(servers: List<VpnServer>) = withContext(Dispatchers.IO) {
         val now = System.currentTimeMillis()
