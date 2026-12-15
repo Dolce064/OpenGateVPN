@@ -28,4 +28,15 @@ class QualityRankerTest {
         val rating = QualityRanker.rate(listOf(row("FAILURE", age = QualityRanker.DAY)), "WIFI-DUAL", now, 50.0)
         assertEquals("STALE", rating.state)
     }
+    @Test fun handshakeIsNotInternetVerification() {
+        val rating = QualityRanker.rate(listOf(row("TUNNEL_ONLY")), "WIFI-DUAL", now, 50.0)
+        assertEquals("TUNNEL_ONLY", rating.state)
+        assertEquals(0, rating.successes)
+    }
+    @Test fun earlyDropReducesRank() {
+        val base = listOf(row("SUCCESS"))
+        val stable = QualityRanker.rate(base, "WIFI-DUAL", now, 50.0)
+        val dropped = QualityRanker.rate(base + row("SESSION_DROP"), "WIFI-DUAL", now, 50.0)
+        assertTrue(dropped.points < stable.points)
+    }
 }
