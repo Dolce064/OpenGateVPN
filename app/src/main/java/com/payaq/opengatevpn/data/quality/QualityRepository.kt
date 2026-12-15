@@ -62,11 +62,17 @@ object NetworkQuality {
             caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> "ETHERNET"
             else -> "OTHER"
         }
-        val addresses = cm.getLinkProperties(network)?.linkAddresses.orEmpty()
+        val links = cm.getLinkProperties(network)
+        val addresses = links?.linkAddresses.orEmpty().map { it.address }
+        val defaults = links?.routes.orEmpty().filter { it.isDefaultRoute }
+        val hasV4 = addresses.any { it is Inet4Address && !it.isLinkLocalAddress && !it.isLoopbackAddress } &&
+            defaults.any { it.destination.address is Inet4Address }
+        val hasV6 = addresses.any { it is Inet6Address && !it.isLinkLocalAddress && !it.isLoopbackAddress } &&
+            defaults.any { it.destination.address is Inet6Address }
         val ip = when {
-            addresses.any { it.address is Inet4Address } && addresses.any { it.address is Inet6Address } -> "DUAL"
-            addresses.any { it.address is Inet4Address } -> "V4"
-            addresses.any { it.address is Inet6Address } -> "V6"
+            hasV4 && hasV6 -> "DUAL"
+            hasV4 -> "V4"
+            hasV6 -> "V6"
             else -> "UNKNOWN"
         }
         return NetworkSnapshot(network, "$type-$ip", caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED))
@@ -77,7 +83,7 @@ object NetworkQuality {
         val active = cm.activeNetwork
         val caps = cm.getNetworkCapabilities(snapshot.network) ?: return false
         return (active == snapshot.network || this.snapshot(context).network == snapshot.network) &&
-            caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+            this.snapshot(context) == snapshot && caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
     }
     fun available(context: Context): Boolean {
         val cm = manager(context)
