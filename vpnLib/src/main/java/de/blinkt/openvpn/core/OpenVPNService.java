@@ -867,7 +867,7 @@ public class OpenVPNService extends VpnService implements StateListener, Callbac
                 process.join(900);
                 if (process.isAlive()) {
                     if (runnable instanceof OpenVPNThread) ((OpenVPNThread) runnable).stopProcess();
-                    process.interrupt();
+                    else process.interrupt();
                     process.join(1400);
                 }
                 if (process.isAlive()) return false;
