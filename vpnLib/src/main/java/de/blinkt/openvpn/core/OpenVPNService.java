@@ -127,7 +127,10 @@ public class OpenVPNService extends VpnService implements StateListener, Callbac
 
     private DeviceStateReceiver mDeviceStateReceiver;
     private boolean mDisplayBytecount = false;
-    private boolean mStarting = false;
+    private volatile boolean mStarting = false;
+    private volatile long commandGeneration = 0;
+    private volatile boolean destroyed = false;
+    private Thread managementThread;
     private boolean mIsUserDisconnect = false;
     private boolean mWasConnected = false;
     private long mConnecttime;
@@ -171,7 +174,7 @@ public class OpenVPNService extends VpnService implements StateListener, Callbac
     private String mRemoteGW;
     private Handler guiHandler;
     private Toast mlastToast;
-    private Runnable mOpenVPNThread;
+    private volatile Runnable mOpenVPNThread;
     private HandlerThread mCommandHandlerThread;
     private Handler mCommandHandler;
 
@@ -282,9 +285,11 @@ public class OpenVPNService extends VpnService implements StateListener, Callbac
     public void onRevoke() {
         VpnStatus.logError(R.string.permission_revoked);
         VpnStatus.updateStateString("USER_REVOKED", "", R.string.permission_revoked, ConnectionStatus.LEVEL_NOTCONNECTED);
-        final OpenVPNManagement management = mManagement;
+        VpnStatus.invalidateSmartGateGeneration();
+        final long command = ++commandGeneration;
         mCommandHandler.post(() -> {
-            if (management != null) management.stopVPN(false);
+            if (command != commandGeneration || destroyed) return;
+            stopCurrentEngine();
             endVpnService();
         });
     }
@@ -292,6 +297,10 @@ public class OpenVPNService extends VpnService implements StateListener, Callbac
     // Similar to revoke but do not try to stop process
     public void openvpnStopped() {
         endVpnService();
+    }
+
+    public void openvpnStopped(OpenVPNThread source) {
+        if (source == mOpenVPNThread && !mStarting) endVpnService();
     }
 
     private boolean isAlwaysActiveEnabled()
@@ -571,13 +580,18 @@ public class OpenVPNService extends VpnService implements StateListener, Callbac
         }
 
         if (intent != null && (DISCONNECT_VPN.equals(intent.getAction()) || USER_DISCONNECT_VPN.equals(intent.getAction()))) {
-            if (USER_DISCONNECT_VPN.equals(intent.getAction()))
+            final boolean userStop = USER_DISCONNECT_VPN.equals(intent.getAction());
+            if (userStop) {
                 VpnStatus.updateStateString("USER_STOP", "", R.string.state_noprocess, ConnectionStatus.LEVEL_NOTCONNECTED);
-            try {
-                stopVPN(false);
-            } catch (RemoteException e) {
-                VpnStatus.logException(e);
+                VpnStatus.invalidateSmartGateGeneration();
             }
+            final long command = ++commandGeneration;
+            mIsUserDisconnect = true;
+            mCommandHandler.post(() -> {
+                if (destroyed || command != commandGeneration) return;
+                if (stopCurrentEngine()) endVpnService();
+                else VpnStatus.logError("VPN engine did not terminate within the stop deadline");
+            });
             return START_NOT_STICKY;
         }
 
@@ -612,7 +626,8 @@ public class OpenVPNService extends VpnService implements StateListener, Callbac
         }
 
         /* start the OpenVPN process itself in a background thread */
-        mCommandHandler.post(() -> startOpenVPN(intent, startId));
+        final long command = ++commandGeneration;
+        mCommandHandler.post(() -> startOpenVPN(intent, startId, command));
 
         return START_STICKY;
     }
@@ -709,7 +724,8 @@ public class OpenVPNService extends VpnService implements StateListener, Callbac
 
 
 
-    private void startOpenVPN(Intent intent, int startId) {
+    private void startOpenVPN(Intent intent, int startId, long command) {
+        if (destroyed || command != commandGeneration) return;
         VpnProfile vp = fetchVPNProfile(intent);
         if (vp == null) {
             stopSelf(startId);
@@ -733,6 +749,22 @@ public class OpenVPNService extends VpnService implements StateListener, Callbac
             return;
         }
 
+        // Do not change the active profile until the preceding engine is confirmed stopped.
+        mStarting = true;
+        boolean stopped = stopCurrentEngine();
+        mStarting = false;
+        if (destroyed || command != commandGeneration) return;
+        if (!stopped) {
+            VpnStatus.updateStateString("ENGINE_STOP_TIMEOUT", "", R.string.state_noprocess, ConnectionStatus.LEVEL_NOTCONNECTED);
+            return;
+        }
+        String requested = vp.getUUIDString();
+        if (intent != null && intent.hasExtra(EXTRA_PROFILEUUID) && !VpnStatus.isSmartGateGeneration(requested)) {
+            stopSelf(startId);
+            return;
+        }
+        if (intent == null || !intent.hasExtra(EXTRA_PROFILEUUID))
+            VpnStatus.beginSmartGateGeneration(java.util.UUID.randomUUID().toString());
         mProfile = vp;
         ProfileManager.setConnectedVpnProfile(this, vp);
         VpnStatus.setConnectedVPNProfile(vp.getUUIDString());
@@ -751,12 +783,7 @@ public class OpenVPNService extends VpnService implements StateListener, Callbac
         String[] argv = VPNLaunchHelper.buildOpenvpnArgv(this);
 
 
-        // Set a flag that we are starting a new VPN
-        mStarting = true;
-        // Stop the previous session by interrupting the thread.
-        stopOldOpenVPNProcess(mManagement, mOpenVPNThread);
-        // An old running VPN should now be exited
-        mStarting = false;
+        if (destroyed || command != commandGeneration) return;
 
         // Start a new session by creating a new thread.
         boolean useOpenVPN3 = VpnProfile.doUseOpenVPN3(this);
@@ -767,8 +794,9 @@ public class OpenVPNService extends VpnService implements StateListener, Callbac
             OpenVpnManagementThread ovpnManagementThread = new OpenVpnManagementThread(mProfile, this);
             if (ovpnManagementThread.openManagementInterface(this)) {
                 Thread mSocketManagerThread = new Thread(ovpnManagementThread, "OpenVPNManagementThread");
-                mSocketManagerThread.start();
+                managementThread = mSocketManagerThread;
                 mManagement = ovpnManagementThread;
+                mSocketManagerThread.start();
                 VpnStatus.logInfo("started Socket Thread");
             } else {
                 endVpnService();
@@ -785,6 +813,10 @@ public class OpenVPNService extends VpnService implements StateListener, Callbac
             processThread = new OpenVPNThread(this, argv, nativeLibraryDirectory, tmpDir);
         }
 
+        if (destroyed || command != commandGeneration) {
+            stopCurrentEngine();
+            return;
+        }
         synchronized (mProcessLock) {
             mOpenVPNThread = processThread;
             mProcessThread = new Thread(processThread, "OpenVPNProcessThread");
@@ -805,6 +837,7 @@ public class OpenVPNService extends VpnService implements StateListener, Callbac
         final DeviceStateReceiver newDeviceStateReceiver = new DeviceStateReceiver(mManagement);
 
         guiHandler.post(() -> {
+            if (destroyed || command != commandGeneration) return;
             if (oldDeviceStateReceiver != null)
                 unregisterDeviceStateReceiver(oldDeviceStateReceiver);
 
@@ -814,35 +847,51 @@ public class OpenVPNService extends VpnService implements StateListener, Callbac
     }
 
 
-    private void stopOldOpenVPNProcess(OpenVPNManagement management,
-                                       Runnable mamanagmentThread) {
-        if (management != null) {
-            if (mamanagmentThread instanceof OpenVPNThread)
-                ((OpenVPNThread) mamanagmentThread).setReplaceConnection();
-            if (management.stopVPN(true)) {
-                // an old was asked to exit, wait 1s
-                try {
-                    Thread.sleep(1000);
-                } catch (InterruptedException e) {
-                    //ignore
+    // Only the command worker waits for engine termination. Never join while holding
+    // mProcessLock: the terminating process may need that lock during cleanup.
+    private boolean stopCurrentEngine() {
+        final Thread process;
+        final Runnable runnable;
+        synchronized (mProcessLock) {
+            process = mProcessThread;
+            runnable = mOpenVPNThread;
+        }
+        final Thread socketThread = managementThread;
+        final OpenVPNManagement management = mManagement;
+        if (runnable instanceof OpenVPNThread) ((OpenVPNThread) runnable).setReplaceConnection();
+        if (management != null) management.stopVPN(true);
+        try {
+            if (process != null) {
+                process.join(900);
+                if (process.isAlive()) {
+                    if (runnable instanceof OpenVPNThread) ((OpenVPNThread) runnable).stopProcess();
+                    process.interrupt();
+                    process.join(1400);
                 }
+                if (process.isAlive()) return false;
+            }
+            if (socketThread != null) {
+                socketThread.join(700);
+                if (socketThread.isAlive()) return false;
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return false;
+        }
+        synchronized (mProcessLock) {
+            if (mProcessThread == process) {
+                mProcessThread = null;
+                mOpenVPNThread = null;
+                mManagement = null;
+                managementThread = null;
             }
         }
-
-        forceStopOpenVpnProcess();
+        return true;
     }
 
     public void forceStopOpenVpnProcess() {
-        synchronized (mProcessLock) {
-            if (mProcessThread != null) {
-                mProcessThread.interrupt();
-                try {
-                    Thread.sleep(1000);
-                } catch (InterruptedException e) {
-                    //ignore
-                }
-            }
-        }
+        final Runnable runnable = mOpenVPNThread;
+        if (runnable instanceof OpenVPNThread) ((OpenVPNThread) runnable).stopProcess();
     }
 
     private OpenVPNManagement instantiateOpenVPN3Core() {
@@ -873,11 +922,14 @@ public class OpenVPNService extends VpnService implements StateListener, Callbac
 
     @Override
     public void onDestroy() {
+        destroyed = true;
+        ++commandGeneration;
         synchronized (mProcessLock) {
             if (mProcessThread != null && mManagement != null) {
                 mManagement.stopVPN(true);
             }
         }
+        forceStopOpenVpnProcess();
         if (mCommandHandler != null) mCommandHandler.removeCallbacksAndMessages(null);
         if (mCommandHandlerThread != null) mCommandHandlerThread.quitSafely();
 
