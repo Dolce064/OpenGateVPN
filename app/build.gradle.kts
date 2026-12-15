@@ -6,11 +6,15 @@ plugins {
 }
 
 // Local release signing: keystore.properties + opengate-release.jks at project root (both
-// git-ignored). When absent, release builds fall back to the debug key.
+// git-ignored). Release packaging requires explicit signing credentials.
 val keystoreProps = Properties().apply {
     val f = rootProject.file("keystore.properties")
     if (f.exists()) f.inputStream().use { load(it) }
 }
+
+val hasReleaseSigning = listOf("storeFile", "storePassword", "keyAlias", "keyPassword")
+    .all { !keystoreProps.getProperty(it).isNullOrBlank() }
+val releaseKeyExists = hasReleaseSigning && rootProject.file(keystoreProps.getProperty("storeFile")).isFile
 
 android {
     namespace = "com.payaq.opengatevpn"
@@ -34,7 +38,7 @@ android {
     }
 
     signingConfigs {
-        if (keystoreProps.isNotEmpty()) {
+        if (releaseKeyExists) {
             create("release") {
                 storeFile = rootProject.file(keystoreProps.getProperty("storeFile"))
                 storePassword = keystoreProps.getProperty("storePassword")
@@ -49,10 +53,7 @@ android {
             optimization {
                 enable = true
             }
-            signingConfig = if (keystoreProps.isNotEmpty())
-                signingConfigs.getByName("release")
-            else
-                signingConfigs.getByName("debug")
+            signingConfig = if (releaseKeyExists) signingConfigs.getByName("release") else null
         }
     }
     compileOptions {
@@ -69,6 +70,16 @@ android {
             useLegacyPackaging = true
         }
     }
+}
+
+// Debug builds remain available without a release key; release builds fail closed.
+val requireReleaseSigning = tasks.register("requireReleaseSigning") {
+    doLast {
+        check(releaseKeyExists) { "Release signing requires a valid local keystore.properties and keystore file." }
+    }
+}
+tasks.matching { it.name == "preReleaseBuild" || it.name == "packageRelease" || it.name == "bundleRelease" }.configureEach {
+    dependsOn(requireReleaseSigning)
 }
 
 dependencies {
