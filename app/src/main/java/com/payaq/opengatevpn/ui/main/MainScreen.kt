@@ -107,6 +107,7 @@ fun MainScreen(
 
     var selectedTab by remember { mutableIntStateOf(0) }
     var showServerExplorer by remember { mutableStateOf(false) }
+    var showSplitTunnel by remember { mutableStateOf(false) }
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val coroutineScope = rememberCoroutineScope()
 
@@ -149,7 +150,7 @@ fun MainScreen(
             TopBar(
                 isRefreshing = viewModel.isRefreshing,
                 onRefreshClick = { viewModel.loadServers() },
-                onSettingsClick = { /* Future settings */ }
+                onSettingsClick = { showSplitTunnel = true }
             )
 
             // ── Tab Content ─────────────────────────────────────────────────────
@@ -210,6 +211,8 @@ fun MainScreen(
             )
         }
         }
+
+        if (showSplitTunnel) SplitTunnelDialog { showSplitTunnel = false }
 
         // ── Splash Overlay ──────────────────────────────────────────────────
         // Covers the UI until the first directory load finishes, then fades out.
@@ -435,6 +438,9 @@ private fun TopBar(
         }
 
         Row(verticalAlignment = Alignment.CenterVertically) {
+            IconButton(onClick = onSettingsClick) {
+                Icon(Icons.Rounded.Settings, contentDescription = "Split tunneling", tint = Primary)
+            }
             // Disabled while a refresh is in flight — overlapping fetches would race each other.
             IconButton(onClick = onRefreshClick, enabled = !isRefreshing) {
                 Icon(
