@@ -51,3 +51,12 @@
 - Connection controller now has process scope instead of Activity scope; this preserves ongoing state, retry and history across Activity recreation, not Android process death. Recovered existing connected state is treated as untracked, not verified; no auto-retry of untracked dropped session.
 - Three generation-gate regression tests added. They are isolated unit tests, not proof of complete engine lifecycle correctness.
 - Still open: service-owned controller, complete process-death recovery, notification soft pause/resume, exact request/session IDs beyond profile generation, platform/engine integration tests and stop-timeout behavior on device. No device testing claimed.
+
+## v0.5-alpha.3 (internal)
+- Alpha.2b CI succeeded (run 49669659845).
+- Verification has a 6.5 s monotonic decision deadline covering VPN visibility, DNS and HTTPS; API 29+ uses cancellable DnsResolver, older Android uses bounded blocking DNS worker. HTTPS uses bounded worker and best-effort asynchronous disconnect on cancellation. Late results discarded. Worker limits prevent unbounded queued probes; a stuck legacy call may persist and subsequent probes may return UNKNOWN.
+- Applied routing and profile generation captured in attempt ticket. Probe requires same active VPN and same observed physical network; changed/unknown starting network not credited in history. Immediate observed network changes invalidate in-flight and completed verification, with separate debounced ranking. No additional endpoint or automatic server sweep.
+- IP family classification requires non-link-local address and default route. This does not establish actual IPv4/IPv6/DNS leakage protection.
+- Attempt/sequence deadline includes local startup; late connection success rejected. Timeout and unexplained teardown are UNKNOWN rather than attributed server failure; explicit auth failure remains conditional on consistent validated network. Local engine stop timeout cancels retry.
+- Added three pure unit tests for deadline and generation/network rejection. Device DNS cancellation, rapid transitions, actual routing and service stop behavior still need integration testing. 30 s is connection attempt budget, not a guaranteed end-to-end limit including permission, verification and engine shutdown.
+- Remaining: final configuration policy, service ownership and process-death recovery, data consistency/expiry, performance diagnostics and physical-device/release verification.
