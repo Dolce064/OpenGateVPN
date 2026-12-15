@@ -1,6 +1,7 @@
 package com.payaq.opengatevpn.data.vpn
 
 import android.content.Context
+import android.content.pm.PackageManager
 import de.blinkt.openvpn.VpnProfile
 
 /** Local application routing preferences, applied to the next VPN connection. */
@@ -23,11 +24,16 @@ object SplitTunnelSettings {
 
     fun applyTo(context: Context, profile: VpnProfile) {
         val mode = mode(context)
-        val selected = packages(context)
+        val selected = SplitTunnelPolicy.resolve(mode, packages(context)) { pkg ->
+            try {
+                @Suppress("DEPRECATION")
+                context.packageManager.getApplicationInfo(pkg, 0)
+                true
+            } catch (_: PackageManager.NameNotFoundException) { false }
+        }
         profile.mAllowedAppsVpn.clear()
         profile.mAllowedAppsVpnAreDisallowed = mode != "include"
         profile.mAllowAppVpnBypass = false
         if (mode != "all") profile.mAllowedAppsVpn.addAll(selected)
-        require(mode != "include" || selected.isNotEmpty())
     }
 }
