@@ -44,7 +44,7 @@ public class OpenVpnManagementThread implements Runnable, OpenVPNManagement {
 
     private pauseReason lastPauseReason = pauseReason.noNetwork;
     private PausedStateCallback mPauseCallback;
-    private boolean mShuttingDown;
+    private volatile boolean mShuttingDown;
     private final Runnable mResumeHoldRunnable = () -> {
         if (shouldBeRunning()) {
             releaseHoldCmd();
@@ -59,20 +59,21 @@ public class OpenVpnManagementThread implements Runnable, OpenVPNManagement {
 
     }
 
-    private static boolean stopOpenVPN() {
-        synchronized (active) {
-            boolean sendCMD = false;
-            for (OpenVpnManagementThread mt : active) {
-                sendCMD = mt.managmentCommand("signal SIGINT\n");
-                try {
-                    if (mt.mSocket != null)
-                        mt.mSocket.close();
-                } catch (IOException e) {
-                    // Ignore close error on already closed socket
-                }
-            }
-            return sendCMD;
-        }
+    private boolean stopOpenVPN() {
+        // Stop only this management instance, not another connection's socket.
+        mShuttingDown = true;
+        mResumeHandler.removeCallbacks(mResumeHoldRunnable);
+        boolean sent = managmentCommand("signal SIGINT\n");
+        try {
+            if (mSocket != null) mSocket.close();
+        } catch (IOException ignored) {}
+        try {
+            if (mServerSocket != null) mServerSocket.close();
+        } catch (IOException ignored) {}
+        try {
+            if (mServerSocketLocal != null) mServerSocketLocal.close();
+        } catch (IOException ignored) {}
+        return sent;
     }
 
     public boolean openManagementInterface(@NonNull Context c) {
@@ -177,11 +178,13 @@ public class OpenVpnManagementThread implements Runnable, OpenVPNManagement {
                 pendingInput = processInput(pendingInput);
             }
         } catch (IOException e) {
-            if (!e.getMessage().equals("socket closed") && !e.getMessage().equals("Connection reset by peer"))
+            if (!mShuttingDown && !"socket closed".equals(e.getMessage()) && !"Connection reset by peer".equals(e.getMessage()))
                 VpnStatus.logException(e);
-        }
-        synchronized (active) {
-            active.remove(this);
+        } finally {
+            mResumeHandler.removeCallbacks(mResumeHoldRunnable);
+            synchronized (active) {
+                active.remove(this);
+            }
         }
     }
 
@@ -219,7 +222,7 @@ public class OpenVpnManagementThread implements Runnable, OpenVPNManagement {
     private String processInput(String pendingInput) {
 
 
-        while (pendingInput.contains("\n")) {
+        while (!mShuttingDown && pendingInput.contains("\n")) {
             String[] tokens = pendingInput.split("\\r?\\n", 2);
             processCommand(tokens[0]);
             if (tokens.length == 1)
@@ -373,15 +376,15 @@ public class OpenVpnManagementThread implements Runnable, OpenVPNManagement {
 
     private void releaseHoldCmd() {
         mResumeHandler.removeCallbacks(mResumeHoldRunnable);
-        if ((System.currentTimeMillis() - mLastHoldRelease) < 5000) {
-            try {
-                Thread.sleep(3000);
-            } catch (InterruptedException ignored) {
-            }
-
+        if (mShuttingDown || !mWaitingForRelease) return;
+        long now = android.os.SystemClock.elapsedRealtime();
+        long elapsed = now - mLastHoldRelease;
+        if (mLastHoldRelease != 0 && elapsed < 3000L) {
+            mResumeHandler.postDelayed(mResumeHoldRunnable, 3000L - elapsed);
+            return;
         }
         mWaitingForRelease = false;
-        mLastHoldRelease = System.currentTimeMillis();
+        mLastHoldRelease = now;
         managmentCommand("hold release\n");
         managmentCommand("bytecount " + mBytecountInterval + "\n");
         managmentCommand("state on\n");
