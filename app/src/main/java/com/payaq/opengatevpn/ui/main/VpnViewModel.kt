@@ -83,6 +83,8 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
     private val appContext = application
     private var verificationJob: Job? = null
     private var verifyingTicket: AttemptTicket? = null
+    private var verificationNetwork: com.payaq.opengatevpn.data.quality.NetworkSnapshot? = null
+    private var attemptStartedMs = 0L
     private var sessionTicket: AttemptTicket? = null
     private var sessionStartedMs = 0L
     private var sequenceStartedMs = 0L
@@ -119,6 +121,7 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
     private fun finishVerification(reason: String) {
         val ticket = verifyingTicket
         verifyingTicket = null
+        verificationNetwork = null
         verificationJob?.cancel()
         if (ticket != null) {
             if (connectionState == ConnectionState.CONNECTED) statusLabel = "VPN CONNECTED · INTERNET UNVERIFIED"
@@ -152,6 +155,7 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
             return false
         }
         launchPending = true
+        attemptStartedMs = SystemClock.elapsedRealtime()
         beginAttempt()
         if (!vpnManager.startVpn(config)) {
             launchPending = false
@@ -221,6 +225,7 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
         verifyingTicket = ticket
         statusLabel = "VPN CONNECTED · CHECKING INTERNET"
         val probeNetwork = NetworkQuality.snapshot(appContext)
+        verificationNetwork = probeNetwork
         val probeStarted = SystemClock.elapsedRealtime()
         verificationJob = viewModelScope.launch {
             val result = NetworkQuality.verify(appContext)
@@ -232,6 +237,7 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
                 VpnStatus.getSmartGateGeneration(), sameNetwork,
                 VerificationPolicy.remaining(probeStarted, SystemClock.elapsedRealtime()))
             verifyingTicket = null
+            verificationNetwork = null
             val total = ticket.elapsed()
             val success = valid && result.result == "SUCCESS"
             val reason = if (!valid) "Verification expired or connection changed" else result.reason
@@ -456,7 +462,8 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
     private fun refreshNetwork() {
         mainHandler.post {
             val immediate = NetworkQuality.snapshot(appContext)
-            if (immediate != lastNetwork) finishVerification("Underlying network changed")
+            if (verificationNetwork?.let { it != immediate } == true)
+                finishVerification("Underlying network changed")
             networkRefreshJob?.cancel()
             networkRefreshJob = viewModelScope.launch {
                 delay(750L)
@@ -465,7 +472,8 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
                 val previous = lastNetwork
                 lastNetwork = current
                 addLog("NETWORK", "${previous.type} → ${current.type}; validated=${current.validated}")
-                if (current.network != previous.network) finishVerification("Underlying network changed")
+                if (verificationNetwork?.let { it != current } == true)
+                    finishVerification("Underlying network changed")
                 val snapshot = fullServers
                 if (snapshot.isNotEmpty()) {
                     val ranked = rankedServers(snapshot)
@@ -697,8 +705,7 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
 
     private fun startConnectionWatchdog() {
         connectionWatchdogJob?.cancel()
-        val limit = minOf(RetryPolicy.ATTEMPT_TIMEOUT_MS,
-            RetryPolicy.remaining(sequenceStartedMs, SystemClock.elapsedRealtime()))
+        val limit = RetryPolicy.attemptRemaining(attemptStartedMs, sequenceStartedMs, SystemClock.elapsedRealtime())
         connectionWatchdogJob = viewModelScope.launch {
             delay(limit.coerceAtLeast(1L))
             if (launchPending && connectionState in listOf(ConnectionState.CONNECTING, ConnectionState.RECONNECTING)) {
@@ -742,8 +749,8 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
                     connectionState in listOf(ConnectionState.SEARCHING_NODES, ConnectionState.RECONNECTING)
                 if (!launchPending && !reattaching && connectionState != ConnectionState.CONNECTED) return
                 if (connectionState == ConnectionState.CONNECTED) return
-                if (launchPending && RetryPolicy.remaining(sequenceStartedMs, SystemClock.elapsedRealtime()) <= 0L) {
-                    failConnection("Retry budget exceeded", "Tunnel established after the connection deadline.", "Late tunnel result discarded.")
+                if (launchPending && RetryPolicy.attemptRemaining(attemptStartedMs, sequenceStartedMs, SystemClock.elapsedRealtime()) <= 0L) {
+                    failConnection("Retry budget exceeded", "Tunnel established after the attempt or sequence deadline.", "Late tunnel result discarded.")
                     return
                 }
                 launchPending = false
