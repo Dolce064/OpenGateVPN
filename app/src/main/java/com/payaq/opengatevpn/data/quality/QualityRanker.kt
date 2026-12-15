@@ -34,7 +34,7 @@ object QualityRanker {
         val speedPoints = if (latency.isEmpty()) 0.5 else 1.0 / (1.0 + latency[latency.size / 2] / 3000.0)
         val mostRelevant = localLatest ?: last
         val age = (now - mostRelevant.timeMs).coerceAtLeast(0)
-        val failed = mostRelevant.result == "FAILURE" && age < 30 * 60_000L
+        val failed = localLatest?.result == "FAILURE" && age < 30 * 60_000L
         val state = when {
             failed -> "FAILED"
             mostRelevant.result == "SUCCESS" && age <= DAY -> "VERIFIED"
@@ -44,6 +44,6 @@ object QualityRanker {
         val freshness = 2.0.pow(-age.toDouble() / DAY)
         val adjusted = (35 + apiPoints.coerceIn(0.0, 100.0)*0.3) * (1-freshness) + points * freshness
         return Rating(if (failed) adjusted.coerceAtMost(25.0) else adjusted.coerceIn(0.0,100.0),
-            state, successes, failures, mostRelevant.timeMs)
+            state, successes, failures, relevant.firstOrNull { it.result == "SUCCESS" }?.timeMs ?: 0L)
     }
 }
