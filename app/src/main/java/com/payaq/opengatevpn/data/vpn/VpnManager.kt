@@ -57,6 +57,9 @@ class VpnManager(private val context: Context) {
             profile.mProfileCreator = context.packageName
             SplitTunnelSettings.applyTo(context, profile)
 
+            val selfRouted = if (profile.mAllowedAppsVpnAreDisallowed)
+                context.packageName !in profile.mAllowedAppsVpn else context.packageName in profile.mAllowedAppsVpn
+            attemptTicket = attemptTicket?.copy(generation = profile.uuidString, selfRouted = selfRouted)
             setTemporaryProfile(context, profile)
             VpnStatus.beginSmartGateGeneration(profile.uuidString)
             startOpenVpn(profile, context, "VPN Gate Connection", true)
