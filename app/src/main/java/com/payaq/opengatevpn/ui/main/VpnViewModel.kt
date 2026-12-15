@@ -2,6 +2,8 @@ package com.payaq.opengatevpn.ui.main
 
 import android.app.Application
 import android.os.Handler
+import android.os.SystemClock
+import android.net.VpnService
 import android.os.Looper
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
@@ -25,6 +27,8 @@ import com.payaq.opengatevpn.data.quality.QualityRepository
 import com.payaq.opengatevpn.data.quality.NetworkQuality
 import com.payaq.opengatevpn.data.quality.ConfigIdentity
 import com.payaq.opengatevpn.data.quality.AttemptTicket
+import com.payaq.opengatevpn.data.quality.RetryPolicy
+import com.payaq.opengatevpn.data.vpn.SplitTunnelSettings
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
@@ -70,6 +74,77 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
     private val quality = QualityRepository(application)
     private val appContext = application
     private var verificationJob: Job? = null
+    private var verifyingTicket: AttemptTicket? = null
+    private var sessionTicket: AttemptTicket? = null
+    private var sessionStartedMs = 0L
+    private var sequenceStartedMs = 0L
+    private var sequenceCountry = ""
+    private var launchPending = false
+    private val tried = mutableSetOf<String>()
+    private val cooldown = mutableMapOf<String, Long>()
+
+    private fun startSequence() {
+        tried.clear()
+        sequenceStartedMs = SystemClock.elapsedRealtime()
+        sequenceCountry = selectedServer?.countryShort.orEmpty()
+        selectedServer?.let { tried.add(ConfigIdentity.key(it)) }
+    }
+
+    private fun cooldownKey(server: VpnServer, network: String) = network + "|" + ConfigIdentity.key(server)
+
+    private fun nextCandidate(): VpnServer? {
+        val now = SystemClock.elapsedRealtime()
+        cooldown.entries.removeAll { it.value <= now }
+        val network = NetworkQuality.snapshot(appContext).type
+        val rows = displayServers.mapNotNull { row ->
+            val server = serverLookup[row.ip] ?: return@mapNotNull null
+            RetryPolicy.Candidate(ConfigIdentity.key(server), server.countryShort, row.overallRankScore,
+                row.verificationState == "FAILED")
+        }
+        val cooling = fullServers.filter { cooldown.containsKey(cooldownKey(it, network)) }
+            .map { ConfigIdentity.key(it) }.toSet()
+        val next = RetryPolicy.next(rows, sequenceCountry, tried, cooling) ?: return null
+        return fullServers.firstOrNull { ConfigIdentity.key(it) == next.id }
+    }
+
+    private fun finishVerification(reason: String) {
+        val ticket = verifyingTicket
+        verifyingTicket = null
+        verificationJob?.cancel()
+        if (ticket != null) {
+            addLog("VERIFY", "$reason · UNKNOWN")
+            recordResult(ticket, "UNKNOWN", reason, ticket.elapsed())
+        }
+    }
+
+    private fun endSession(reason: String, dropped: Boolean) {
+        finishVerification(reason)
+        val ticket = sessionTicket ?: return
+        sessionTicket = null
+        val duration = (SystemClock.elapsedRealtime() - sessionStartedMs).coerceAtLeast(0L)
+        val result = if (dropped && NetworkQuality.stillUsable(appContext, ticket.network)) "SESSION_DROP" else "SESSION_END"
+        addLog("SESSION", "$result · ${duration}ms · $reason")
+        recordResult(ticket, result, reason, duration)
+    }
+
+    /** Permission grant or a retry starts exactly one pending connection. */
+    fun launchVpn(config: String): Boolean {
+        if (connectionState !in listOf(ConnectionState.CONNECTING, ConnectionState.RECONNECTING) ||
+            launchPending || config != bestServerConfig) return false
+        if (VpnService.prepare(appContext) != null) {
+            onPermissionDenied()
+            return false
+        }
+        launchPending = true
+        beginAttempt()
+        if (!vpnManager.startVpn(config)) {
+            launchPending = false
+            onLaunchFailed()
+            return false
+        }
+        startConnectionWatchdog()
+        return true
+    }
     var showFailedServers by mutableStateOf(false)
 
     private fun recordResult(ticket: AttemptTicket, result: String, reason: String, elapsed: Long) {
@@ -93,24 +168,48 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
         val result = if (attributable && NetworkQuality.stillUsable(appContext, ticket.network))
             "FAILURE" else "UNKNOWN"
         val elapsed = ticket.elapsed()
+        if (result == "FAILURE") {
+            val server = selectedServer
+            if (server != null && server.openVpnConfigDataBase64 == ticket.config) {
+                cooldown[cooldownKey(server, ticket.network.type)] = SystemClock.elapsedRealtime() + RetryPolicy.COOLDOWN_MS
+            }
+        }
         addLog("TIMING", "Attempt ended after ${elapsed}ms: $reason ($result)")
         recordResult(ticket, result, reason, elapsed)
     }
 
     private fun verifyConnectedAttempt() {
         val ticket = vpnManager.takeAttempt() ?: return
-        addLog("TIMING", "Tunnel established in ${ticket.elapsed()}ms (checking internet)")
-        verificationJob?.cancel()
+        sessionTicket = ticket
+        sessionStartedMs = SystemClock.elapsedRealtime()
+        val elapsed = ticket.elapsed()
+        addLog("TIMING", "Tunnel established in ${elapsed}ms (checking internet)")
+        recordResult(ticket, "TUNNEL_ONLY", "Handshake complete", elapsed)
+        val mode = SplitTunnelSettings.mode(appContext)
+        val selected = SplitTunnelSettings.packages(appContext)
+        val selfRouted = when (mode) {
+            "include" -> appContext.packageName in selected
+            "exclude" -> appContext.packageName !in selected
+            else -> true
+        }
+        if (!selfRouted) {
+            addLog("VERIFY", "App excluded by split tunneling · UNKNOWN")
+            recordResult(ticket, "UNKNOWN", "App excluded by split tunneling", elapsed)
+            return
+        }
+        finishVerification("New connection")
+        verifyingTicket = ticket
         verificationJob = viewModelScope.launch {
             var result = NetworkQuality.verify(appContext)
             if (result.reason == "App outside VPN or tunnel not yet visible") {
-                delay(350)
+                delay(500)
                 result = NetworkQuality.verify(appContext)
             }
-            if (connectionState != ConnectionState.CONNECTED) return@launch
-            val elapsed = ticket.elapsed()
-            addLog("VERIFY", "${result.reason} · ${elapsed}ms")
-            recordResult(ticket, result.result, result.reason, elapsed)
+            if (connectionState != ConnectionState.CONNECTED || verifyingTicket !== ticket) return@launch
+            verifyingTicket = null
+            val total = ticket.elapsed()
+            addLog("VERIFY", "${result.reason} · ${total}ms · ${result.result}")
+            recordResult(ticket, result.result, result.reason, total)
         }
     }
 
@@ -331,7 +430,7 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
     /** Single choke point for every state write; owns per-state side effects. */
     private fun transitionTo(newState: ConnectionState, reason: String) {
         val changed = connectionState != newState
-        if (newState != ConnectionState.CONNECTED) verificationJob?.cancel()
+        if (newState != ConnectionState.CONNECTED) finishVerification("Connection changed before verification completed")
         connectionState = newState
         when (newState) {
             ConnectionState.CONNECTED -> {
@@ -349,7 +448,7 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
                 startTelemetry()
             }
             ConnectionState.CONNECTING, ConnectionState.RECONNECTING -> {
-                if (changed) startConnectionWatchdog()
+                // Watchdog starts only after an actual VPN launch, not during permission or cleanup.
             }
             else -> {
                 connectionWatchdogJob?.cancel()
@@ -394,6 +493,9 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
     /** Terminal failure: kill the process, surface honest diagnostics, stop everything. */
     private fun failConnection(headline: String, detail: String, logLine: String) {
         finishFailed(headline, false)
+        launchPending = false
+        pendingConfig = null
+        endSession(headline, false)
         connectionWatchdogJob?.cancel()
         retryJob?.cancel()
         switchLaunchJob?.cancel()
@@ -418,53 +520,66 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
      * volunteer nodes flap, and one bad moment shouldn't look like "server down".
      */
     private fun scheduleConnectRetry(headline: String, detail: String, dropLogLine: String) {
+        if (!launchPending && connectionState != ConnectionState.CONNECTED) return
+        val wasConnected = connectionState == ConnectionState.CONNECTED
+        if (wasConnected) {
+            startSequence()
+            endSession(headline, true)
+        }
         finishFailed(headline, true)
-        val config = bestServerConfig
-        if (config == null || connectAttempts >= MAX_CONNECT_ATTEMPTS) {
-            failConnection(
-                headline, detail,
-                "$dropLogLine Gave up after ${connectAttempts + 1} attempt(s). Please reconnect or choose another server."
-            )
+        launchPending = false
+        connectionWatchdogJob?.cancel()
+        if (!NetworkQuality.available(appContext)) {
+            failConnection("Network unavailable", "No validated internet connection.", "Retry stopped: network unavailable.")
+            return
+        }
+        if (connectAttempts >= MAX_CONNECT_ATTEMPTS ||
+            RetryPolicy.remaining(sequenceStartedMs, SystemClock.elapsedRealtime()) < 2_000L) {
+            failConnection(headline, detail, "$dropLogLine Retry budget exhausted.")
+            return
+        }
+        val next = nextCandidate()
+        if (next == null) {
+            failConnection(headline, detail, "$dropLogLine No more eligible gateways in the selected country.")
             return
         }
         connectAttempts++
+        val previous = selectedServer?.ip
+        tried.add(ConfigIdentity.key(next))
+        activeIntent = ConnectionIntent.AUTO_RETRY
         stopTelemetry()
-        activeIntent = ConnectionIntent.AUTO_RETRY // suppress stale teardown events while retrying
-        vpnStatus =
-            "Retrying ${selectedServer?.countryLong ?: "gateway"}... (attempt ${connectAttempts + 1}/${MAX_CONNECT_ATTEMPTS + 1})"
-        addLog(
-            "RETRY",
-            "$dropLogLine Retrying ${selectedServer?.countryLong ?: "gateway"} (${selectedServer?.ip ?: "?"}) — attempt ${connectAttempts + 1} of ${MAX_CONNECT_ATTEMPTS + 1}."
-        )
-        attemptLabel =
-            "RETRYING CONNECTION (${connectAttempts + 1}/${MAX_CONNECT_ATTEMPTS + 1})..."
-        transitionTo(ConnectionState.RECONNECTING, "retry ${connectAttempts}/${MAX_CONNECT_ATTEMPTS}")
-        val attempt = connectAttempts
+        connectionStartTime = 0L
+        selectedServer = next
+        bestServerConfig = next.openVpnConfigDataBase64
+        isAutoSelectedBest = next.ip == topCandidate()?.ip
+        attemptLabel = "TRYING ANOTHER GATEWAY (${connectAttempts + 1}/${MAX_CONNECT_ATTEMPTS + 1})..."
+        vpnStatus = "Switching to ${next.countryLong}..."
+        addLog("RETRY", "$dropLogLine Switching $previous → ${next.ip} (attempt ${connectAttempts + 1}/${MAX_CONNECT_ATTEMPTS + 1})")
+        transitionTo(ConnectionState.RECONNECTING, "next eligible gateway")
         retryJob?.cancel()
         switchLaunchJob?.cancel()
+        vpnManager.stopVpn()
         retryJob = viewModelScope.launch {
             delay(RETRY_BACKOFF_MS)
-            if (connectionState == ConnectionState.RECONNECTING && activeIntent == ConnectionIntent.AUTO_RETRY) {
-                beginAttempt()
-                addLog("CONNECT", "Launching attempt ${attempt + 1} → ${selectedServer?.ip ?: "?"}...")
-                if (!vpnManager.startVpn(config)) {
-                    failConnection(headline, detail, "Retry attempt $attempt failed to launch.")
-                }
+            if (connectionState != ConnectionState.RECONNECTING || activeIntent != ConnectionIntent.AUTO_RETRY) return@launch
+            if (!NetworkQuality.available(appContext) || RetryPolicy.remaining(sequenceStartedMs, SystemClock.elapsedRealtime()) < 1000L) {
+                failConnection("Retry stopped", "Network unavailable or time budget exceeded.", "Retry cancelled.")
+                return@launch
             }
+            addLog("CONNECT", "Launching alternative gateway ${next.ip}")
+            launchVpn(next.openVpnConfigDataBase64)
         }
     }
 
     private fun startConnectionWatchdog() {
-        if (activeIntent == ConnectionIntent.STOP || activeIntent == ConnectionIntent.PAUSE) return
         connectionWatchdogJob?.cancel()
+        val limit = minOf(RetryPolicy.ATTEMPT_TIMEOUT_MS,
+            RetryPolicy.remaining(sequenceStartedMs, SystemClock.elapsedRealtime()))
         connectionWatchdogJob = viewModelScope.launch {
-            delay(15_000L) // 15 seconds fail-fast timeout for volunteer nodes
-            if (connectionState == ConnectionState.CONNECTING || connectionState == ConnectionState.RECONNECTING) {
-                scheduleConnectRetry(
-                    "Node Unresponsive (Timeout)",
-                    "The volunteer host at ${selectedServer?.ip ?: "gateway"} did not respond in time. It is likely offline or blocking UDP/TCP packets.",
-                    "Node unreachable (15s timeout)."
-                )
+            delay(limit.coerceAtLeast(1L))
+            if (launchPending && connectionState in listOf(ConnectionState.CONNECTING, ConnectionState.RECONNECTING)) {
+                scheduleConnectRetry("Node Unresponsive (Timeout)",
+                    "The selected gateway did not establish a tunnel in time.", "Connection attempt timed out.")
             }
         }
     }
@@ -486,6 +601,10 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
                     vpnManager.stopVpn()
                     return
                 }
+                if (!launchPending && connectionState != ConnectionState.CONNECTED &&
+                    !(connectionState == ConnectionState.RECONNECTING && activeIntent == ConnectionIntent.NONE)) return
+                if (connectionState == ConnectionState.CONNECTED) return
+                launchPending = false
                 // Probe only a newly launched attempt; reattached sessions have no ticket.
                 val wasRetrying = connectAttempts > 0 || activeIntent == ConnectionIntent.AUTO_RETRY
                 transitionTo(ConnectionState.CONNECTED, "handshake complete ($state)")
@@ -507,11 +626,11 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
                     ConnectionIntent.STOP
                 ) || connectionState == ConnectionState.CONNECTING ||
                         connectionState == ConnectionState.RECONNECTING
-                if (!attemptInProgress) return
+                if (!attemptInProgress || !launchPending) return
                 // While the switch settle delay is running, NOTHING has been launched
                 // yet — any progress event here belongs to the dying previous session
                 // and must not mark this attempt as started nor cancel the launch.
-                if (switchLaunchJob?.isActive == true) return
+                if (switchLaunchJob?.isActive == true && !launchPending) return
                 // This attempt is demonstrably alive — a teardown from now on is
                 // ITS failure, not a previous session's goodbye.
                 attemptSawProgress = true
@@ -533,9 +652,8 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
             }
 
             VpnEvent.AUTH_FAILED -> {
-                if (activeIntent == ConnectionIntent.STOP ||
-                    activeIntent == ConnectionIntent.PAUSE
-                ) return
+                if (!launchPending || !attemptSawProgress ||
+                    activeIntent == ConnectionIntent.STOP || activeIntent == ConnectionIntent.PAUSE) return
                 // Handshake failures are a server fault like any other — they go
                 // through the SAME retry chain as timeouts, so every connection
                 // gets an identical number of attempts before the banner appears.
@@ -835,13 +953,16 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
 
         val previousIp = selectedServer?.ip ?: "?"
         vpnManager.takeAttempt()?.let { recordResult(it, "UNKNOWN", "User switched servers", it.elapsed()) }
-        verificationJob?.cancel()
+        endSession("User switched servers", false)
+        launchPending = false
+        pendingConfig = null
         selectServer(newServer)
 
         if (wasActive) {
             retryJob?.cancel()
             switchLaunchJob?.cancel()
             connectAttempts = 0
+            startSequence()
             activeIntent = ConnectionIntent.SWITCH
             lastErrorHeadline = null
             lastErrorDetail = null
@@ -894,18 +1015,17 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
         attemptLabel = "RETRYING CONNECTION..."
     }
 
-    fun onConnectRequested() {
+    fun onConnectRequested(): Boolean {
         val allowed = connectionState in listOf(
             ConnectionState.IDLE,
             ConnectionState.DISCONNECTED,
             ConnectionState.ERROR,
             ConnectionState.PAUSED
-        ) || (connectionState == ConnectionState.CONNECTING &&
-                activeIntent == ConnectionIntent.CONNECT) // continuation after permission dialog
+        )
 
         if (!allowed) {
             logIgnored("connect")
-            return
+            return false
         }
 
         if (connectionState == ConnectionState.PAUSED) {
@@ -924,6 +1044,8 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
         // A banner-initiated retry is single-shot: preset attempts to the max so the
         // first failure exhausts them immediately instead of auto-retrying again.
         connectAttempts = if (manualSingleShotRetry) MAX_CONNECT_ATTEMPTS else 0
+        launchPending = false
+        startSequence()
         beginAttempt()
         transitionTo(ConnectionState.CONNECTING, "user connect")
         vpnStatus = "Connecting to ${selectedServer?.countryLong ?: "Gateway"}..."
@@ -931,6 +1053,7 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
             "CONNECT",
             "Initiating tunnel → ${selectedServer?.countryLong ?: "?"} (${selectedServer?.ip ?: "?"}) · ${selectedServer?.ping ?: "?"}ms..."
         )
+        return true
     }
 
     /** Config parse/launch failed inside VpnManager — report immediately, don't wait out the watchdog. */
@@ -963,6 +1086,8 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
         activeIntent = ConnectionIntent.PAUSE
+        endSession("User paused", false)
+        launchPending = false
         connectionWatchdogJob?.cancel()
         retryJob?.cancel()
         if (connectionStartTime > 0L) {
@@ -982,6 +1107,8 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
         retryJob?.cancel()
         connectAttempts = 0
         activeIntent = ConnectionIntent.RESUME_FROM_PAUSE
+        startSequence()
+        launchPending = true
         beginAttempt()
         attemptLabel = null
         transitionTo(ConnectionState.RECONNECTING, "user resume")
@@ -995,7 +1122,7 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
                 "The paused tunnel session was lost and cannot be resumed. Please connect again.",
                 "Resume failed: no stored session. Please connect again."
             )
-        }
+        } else startConnectionWatchdog()
     }
 
     fun onStopClicked() {
@@ -1015,7 +1142,9 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
         connectAttempts = 0
         activeIntent = ConnectionIntent.STOP
         vpnManager.takeAttempt()?.let { recordResult(it, "UNKNOWN", "User stopped", it.elapsed()) }
-        verificationJob?.cancel()
+        endSession("User stopped", false)
+        launchPending = false
+        pendingConfig = null
         connectionStartTime = 0L
         pausedElapsedSeconds = 0L
         totalSessionMb = 0f
@@ -1055,10 +1184,10 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
 
     companion object {
         /** Extra attempts after the first one before surfacing a hard error banner. */
-        private const val MAX_CONNECT_ATTEMPTS = 2
+        private const val MAX_CONNECT_ATTEMPTS = RetryPolicy.MAX_ATTEMPTS - 1
 
         /** Wait between retry attempts — long enough to let the old process die cleanly. */
-        private const val RETRY_BACKOFF_MS = 2_000L
+        private const val RETRY_BACKOFF_MS = 1_000L
 
         /**
          * After disconnecting one gateway, wait this long before launching the next so
