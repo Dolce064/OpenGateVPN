@@ -137,7 +137,7 @@ class QualityRepository(private val context: Context) {
                 .groupBy { it.configKey }
             servers.map { server ->
                 val display = server.toDisplay()
-                val api = (30.0 / (1.0 + server.ping.coerceAtLeast(0) / 100.0)
+                val api = ((if (server.ping > 0) 30.0 / (1.0 + server.ping / 100.0) else 10.0)
                     + 30.0 * server.speed.coerceAtLeast(0) / (server.speed.coerceAtLeast(0) + 50_000_000.0)
                     + 20.0 * server.uptime.coerceAtLeast(0) / (server.uptime.coerceAtLeast(0) + QualityRanker.DAY.toDouble())
                     + 20.0 * server.score.coerceAtLeast(0) / (server.score.coerceAtLeast(0) + 1_000_000.0))
