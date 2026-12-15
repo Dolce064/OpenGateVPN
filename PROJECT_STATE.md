@@ -43,3 +43,11 @@
 - Retain the native process Runnable for replacement handling; scope management socket shutdown to its own instance, remove stale HOLD callbacks, release HOLD using scheduled delay rather than blocking sleep, and shut down the service command thread on destruction.
 - Fix notification's Activity target.
 - This is not complete generation fencing or service-owned connection control. Delayed callbacks, stop during queued startup, notification pause/resume, recovery after Activity destruction, process termination confirmation and process-death behavior still require follow-up. No real device verification claimed.
+
+## v0.5-alpha.2b (internal)
+- Alpha.2a CI succeeded (run 49667289146).
+- App profile UUID gates management and native exit events at source; queued UI events retain original generation. Stop invalidates generation; service commands carry a separate monotonically increasing execution epoch.
+- Command worker waits for process and management thread termination before replacement, refuses replacement on stop timeout, and serializes process-exit cleanup. Existing timeout budget and encryption unchanged.
+- Connection controller now has process scope instead of Activity scope; this preserves ongoing state, retry and history across Activity recreation, not Android process death. Recovered existing connected state is treated as untracked, not verified; no auto-retry of untracked dropped session.
+- Three generation-gate regression tests added. They are isolated unit tests, not proof of complete engine lifecycle correctness.
+- Still open: service-owned controller, complete process-death recovery, notification soft pause/resume, exact request/session IDs beyond profile generation, platform/engine integration tests and stop-timeout behavior on device. No device testing claimed.
