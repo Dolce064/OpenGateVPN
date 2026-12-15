@@ -4,6 +4,10 @@ import android.app.Application
 import android.os.Handler
 import android.os.SystemClock
 import android.net.VpnService
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
 import android.os.Looper
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
@@ -29,6 +33,7 @@ import com.payaq.opengatevpn.data.quality.QualityRepository
 import com.payaq.opengatevpn.data.quality.NetworkQuality
 import com.payaq.opengatevpn.data.quality.ConfigIdentity
 import com.payaq.opengatevpn.data.quality.AttemptTicket
+import com.payaq.opengatevpn.data.quality.Diagnostics
 import com.payaq.opengatevpn.data.quality.RetryPolicy
 import com.payaq.opengatevpn.data.vpn.SplitTunnelSettings
 import kotlinx.coroutines.delay
@@ -308,7 +313,7 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     /** Connection logs for the Terminal tab. */
-    var connectionLogs by mutableStateOf<List<LogEntry>>(emptyList())
+    var connectionLogs by mutableStateOf<List<LogEntry>>(Diagnostics.load(appContext))
         private set
 
     /** Cached filter+sort so scrolling stays smooth. */
@@ -417,21 +422,90 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
     var pausedElapsedSeconds by mutableLongStateOf(0L)
         private set
 
+    private val networkManager = appContext.getSystemService(ConnectivityManager::class.java)
+    private var networkRefreshJob: Job? = null
+    private var lastNetwork = NetworkQuality.snapshot(appContext)
+    private var networkRegistered = false
+    private val networkCallback = object : ConnectivityManager.NetworkCallback() {
+        override fun onAvailable(network: Network) = refreshNetwork()
+        override fun onLost(network: Network) = refreshNetwork()
+        override fun onCapabilitiesChanged(network: Network, capabilities: NetworkCapabilities) = refreshNetwork()
+        override fun onLinkPropertiesChanged(network: Network, properties: android.net.LinkProperties) = refreshNetwork()
+    }
+    private fun refreshNetwork() {
+        mainHandler.post {
+            networkRefreshJob?.cancel()
+            networkRefreshJob = viewModelScope.launch {
+                delay(750L)
+                val current = NetworkQuality.snapshot(appContext)
+                if (current == lastNetwork) return@launch
+                val previous = lastNetwork
+                lastNetwork = current
+                addLog("NETWORK", "${previous.type} → ${current.type}; validated=${current.validated}")
+                if (current.network != previous.network) finishVerification("Underlying network changed")
+                val snapshot = fullServers
+                if (snapshot.isNotEmpty()) {
+                    val ranked = rankedServers(snapshot)
+                    if (snapshot === fullServers) {
+                        displayServers = ranked
+                        if (isAutoSelectedBest && connectionState in listOf(ConnectionState.IDLE, ConnectionState.DISCONNECTED)) {
+                            val best = topCandidate()
+                            selectedServer = best
+                            bestServerConfig = best?.openVpnConfigDataBase64
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     init {
+        Diagnostics.installCrashRecorder(appContext)
+        if (Diagnostics.lastCrash(appContext) != null)
+            addLog("SYSTEM", "Previous app crash recorded. Export diagnostics to inspect it.")
+        try {
+            networkManager.registerNetworkCallback(NetworkRequest.Builder()
+                .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN).build(), networkCallback)
+            networkRegistered = true
+        } catch (_: Exception) { }
         loadServers()
+    }
+
+    override fun onCleared() {
+        if (networkRegistered) {
+            try { networkManager.unregisterNetworkCallback(networkCallback) } catch (_: Exception) { }
+        }
+        networkRefreshJob?.cancel()
+        super.onCleared()
     }
 
     // ── Logging ─────────────────────────────────────────────────────────────────
 
     /** Add a timestamped log entry, capped at 200 with newest at the bottom. */
     fun addLog(event: String, detail: String) {
-        connectionLogs = (connectionLogs + LogEntry(event = event, detail = detail)).takeLast(200)
+        connectionLogs = (connectionLogs + LogEntry(event = event, detail = detail.take(1000))).takeLast(Diagnostics.LIMIT)
+        Diagnostics.save(appContext, connectionLogs)
     }
 
     /** Clears all terminal logs. */
     fun clearLogs() {
         connectionLogs = emptyList()
+        Diagnostics.clearCrash(appContext)
         addLog("SYSTEM", "Terminal console cleared")
+    }
+
+    fun exportDiagnostics(): String = buildString {
+        appendLine("SmartGate VPN · local diagnostics")
+        val format = java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS", java.util.Locale.ROOT)
+        connectionLogs.forEach { log ->
+            appendLine("[${format.format(java.util.Date(log.timestamp))}] [${log.event}] ${log.detail}")
+        }
+        Diagnostics.lastCrash(appContext)?.let {
+            appendLine()
+            appendLine("LAST APP CRASH (stack only)")
+            appendLine(it)
+        }
     }
 
     // ── State machine core ──────────────────────────────────────────────────────
@@ -600,7 +674,11 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
      * string matching is used only to classify which error message to display.
      */
     fun updateVpnStatus(state: String?, logMessage: String?, level: ConnectionStatus?) {
-        when (classifyEvent(state, level)) {
+        val event = classifyEvent(state, level)
+        if ((launchPending || connectionState == ConnectionState.CONNECTED) && event != VpnEvent.OTHER) {
+            addLog("ENGINE", "${state.orEmpty().take(48).filter { it.isLetterOrDigit() || it == '_' }} · ${level?.name ?: event.name}")
+        }
+        when (event) {
             VpnEvent.CONNECTED -> {
                 if (activeIntent == ConnectionIntent.STOP) {
                     // Stray CONNECTED replay from the daemon we just told to die.
@@ -654,7 +732,7 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
                 ) {
                     activeIntent = ConnectionIntent.NONE
                 }
-                transitionTo(target, "$state ${logMessage ?: ""}".trim())
+                transitionTo(target, state.orEmpty().take(48))
             }
 
             VpnEvent.AUTH_FAILED -> {
@@ -665,8 +743,8 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
                 // gets an identical number of attempts before the banner appears.
                 scheduleConnectRetry(
                     "Handshake Rejected by Gateway",
-                    "The volunteer host at ${selectedServer?.ip ?: "remote"} rejected authentication or the TLS handshake (${logMessage ?: "AUTH_FAILED"}).",
-                    "Handshake rejected by remote node: ${logMessage ?: "AUTH_FAILED"}."
+                    "The volunteer host at ${selectedServer?.ip ?: "remote"} rejected authentication or the TLS handshake (${state ?: "AUTH_FAILED"}).",
+                    "Handshake rejected by remote node: ${state ?: "AUTH_FAILED"}."
                 )
             }
 
@@ -698,8 +776,8 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
                         }
                         scheduleConnectRetry(
                             "Gateway Unreachable",
-                            "The volunteer host at ${selectedServer?.ip ?: "gateway"} closed the connection before a tunnel could be established (${logMessage ?: state ?: "process exited"}).",
-                            "Connection attempt failed: ${logMessage ?: state ?: "process exited"}."
+                            "The volunteer host at ${selectedServer?.ip ?: "gateway"} closed the connection before a tunnel could be established (${state ?: "process exited"}).",
+                            "Connection attempt failed: ${state ?: "process exited"}."
                         )
                     }
                     else -> return // Idle noise; nothing to react to.
@@ -730,11 +808,12 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
         if (state == null) return VpnEvent.OTHER
         val upper = state.uppercase()
         return when {
-            upper.contains("CONNECTED") && !upper.contains("NOT") -> VpnEvent.CONNECTED
             upper.contains("AUTH_FAILED") -> VpnEvent.AUTH_FAILED
             upper.contains("NOPROCESS") ||
                     upper.contains("EXITING") ||
-                    upper.contains("DISCONNECTED") -> VpnEvent.TEARDOWN
+                    upper.contains("DISCONNECTED") ||
+                    upper.contains("NOTCONNECTED") -> VpnEvent.TEARDOWN
+            upper == "CONNECTED" -> VpnEvent.CONNECTED
             upper.contains("RECONNECTING") ||
                     upper.contains("CONNECTING") ||
                     upper.contains("WAIT") ||
