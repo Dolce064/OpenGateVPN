@@ -1,5 +1,13 @@
 package com.payaq.opengatevpn.ui.main
 
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.runtime.rememberCoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import androidx.compose.material3.TextButton
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
@@ -68,6 +76,24 @@ import java.util.Locale
 @Composable
 fun LogsTabContent(viewModel: VpnViewModel) {
     val clipboardManager = LocalClipboardManager.current
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var exportStatus by remember { mutableStateOf("") }
+    val exportLauncher = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("text/plain")) { uri ->
+        if (uri != null) {
+            val content = viewModel.exportDiagnostics()
+            scope.launch {
+                exportStatus = try {
+                    withContext(Dispatchers.IO) {
+                        context.contentResolver.openOutputStream(uri)?.use {
+                            it.write(content.toByteArray(Charsets.UTF_8))
+                        } ?: error("Cannot open export")
+                    }
+                    "Saved"
+                } catch (_: Exception) { "Save failed" }
+            }
+        }
+    }
     var copiedIp by remember { mutableStateOf(false) }
     var copiedLogs by remember { mutableStateOf(false) }
     val state = viewModel.connectionState
@@ -91,7 +117,7 @@ fun LogsTabContent(viewModel: VpnViewModel) {
             )
             Spacer(modifier = Modifier.height(2.dp))
             Text(
-                text = "Security Specifications · Live Terminal Feed",
+                text = "Connection diagnostics · Saved locally",
                 style = TechnicalData,
                 color = TextMuted
             )
@@ -104,13 +130,13 @@ fun LogsTabContent(viewModel: VpnViewModel) {
         ) {
             CompactInfoCard(
                 title = "CIPHER",
-                value = "AES-256-CBC",
+                value = "Negotiated",
                 icon = Icons.Rounded.Security,
                 modifier = Modifier.weight(1f)
             )
             CompactInfoCard(
                 title = "PROTOCOL",
-                value = "OpenVPN UDP",
+                value = "OpenVPN",
                 icon = Icons.Rounded.Lock,
                 modifier = Modifier.weight(1f)
             )
@@ -162,6 +188,14 @@ fun LogsTabContent(viewModel: VpnViewModel) {
             }
         }
 
+        Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            Text("Local only · review before sharing", style = TechnicalData,
+                color = TextMuted, modifier = Modifier.weight(1f))
+            TextButton(onClick = { exportLauncher.launch("smartgate-diagnostics.txt") }) {
+                Text(if (exportStatus.isEmpty()) "SAVE LOGS" else exportStatus)
+            }
+        }
+
         // ── Terminal Console Box ──
         TerminalConsoleBox(
             logs = viewModel.connectionLogs,
@@ -169,11 +203,7 @@ fun LogsTabContent(viewModel: VpnViewModel) {
             state = state,
             onClear = { viewModel.clearLogs() },
             onCopyAll = {
-                val allLogsText = viewModel.connectionLogs.joinToString("\n") { log ->
-                    val time = SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date(log.timestamp))
-                    "[$time] [${log.event}] ${log.detail}"
-                }
-                clipboardManager.setText(AnnotatedString(allLogsText))
+                clipboardManager.setText(AnnotatedString(viewModel.exportDiagnostics()))
                 copiedLogs = true
             },
             copiedLogs = copiedLogs,
@@ -216,7 +246,7 @@ private fun TerminalConsoleBox(
     // Auto-scroll to latest log on update. Target the last log entry itself (index
     // logs.size - 1) with headroom to spare — the old size + 1 target sat exactly on
     // the final item and could go out of range when logs are truncated or cleared.
-    LaunchedEffect(logs.size) {
+    LaunchedEffect(logs.lastOrNull()?.id) {
         if (logs.isNotEmpty()) {
             listState.scrollToItem((logs.size - 1).coerceAtLeast(0))
         }
@@ -262,7 +292,7 @@ private fun TerminalConsoleBox(
                 )
                 Spacer(modifier = Modifier.width(6.dp))
                 Text(
-                    text = "opengate@terminal:~$",
+                    text = "smartgate:~$",
                     style = TechnicalData.copy(
                         fontFamily = GeistMono,
                         fontSize = 11.sp,
