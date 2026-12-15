@@ -54,11 +54,15 @@ public class OpenVPNThread implements Runnable {
     private final String generation;
 
     public OpenVPNThread(OpenVPNService service, String[] argv, String nativelibdir, String tmpdir) {
+        this(service, argv, nativelibdir, tmpdir, VpnStatus.getSmartGateGeneration());
+    }
+
+    public OpenVPNThread(OpenVPNService service, String[] argv, String nativelibdir, String tmpdir, String generation) {
         mArgv = argv;
         mNativeDir = nativelibdir;
         mTmpDir = tmpdir;
         mService = service;
-        generation = VpnStatus.getSmartGateGeneration();
+        this.generation = generation;
         mStreamFuture = new FutureTask<>(() -> mOutputStream);
     }
 
