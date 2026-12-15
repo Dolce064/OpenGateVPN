@@ -5,6 +5,19 @@ import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.os.SystemClock
+import android.os.Build
+import android.os.CancellationSignal
+import android.net.DnsResolver
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.coroutines.delay
+import java.net.InetAddress
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.SynchronousQueue
+import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.atomic.AtomicReference
+import kotlin.coroutines.resume
 import android.util.Base64
 import com.payaq.opengatevpn.data.model.VpnServer
 import com.payaq.opengatevpn.data.model.VpnServerDisplay
@@ -21,10 +34,11 @@ import kotlinx.coroutines.withContext
 import org.json.JSONObject
 
 data class NetworkSnapshot(val network: Network?, val type: String, val validated: Boolean)
-data class AttemptTicket(val config: String, val startedMs: Long, val wallMs: Long, val network: NetworkSnapshot) {
+data class AttemptTicket(val config: String, val startedMs: Long, val wallMs: Long, val network: NetworkSnapshot,
+    val generation: String? = null, val selfRouted: Boolean = false) {
     fun elapsed() = SystemClock.elapsedRealtime() - startedMs
 }
-data class ProbeResult(val result: String, val reason: String)
+data class ProbeResult(val result: String, val reason: String, val dnsMs: Long? = null, val httpsMs: Long? = null)
 
 object NetworkQuality {
     private fun manager(context: Context) = context.getSystemService(ConnectivityManager::class.java)
@@ -74,35 +88,117 @@ object NetworkQuality {
                 caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
         }
     }
-    /** Only verify through the active VPN network; never silently use ordinary internet. */
-    suspend fun verify(context: Context): ProbeResult = withContext(Dispatchers.IO) {
-        val cm = manager(context)
-        val network = cm.activeNetwork ?: return@withContext ProbeResult("UNKNOWN", "No active network")
-        if (cm.getNetworkCapabilities(network)?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) != true)
-            return@withContext ProbeResult("UNKNOWN", "App outside VPN or tunnel not yet visible")
-        val host = "connectivitycheck.gstatic.com"
-        try {
-            if (network.getAllByName(host).isEmpty())
-                return@withContext ProbeResult("UNKNOWN", "Tunnel DNS returned no address")
-        } catch (e: Exception) {
-            return@withContext ProbeResult("UNKNOWN", "Tunnel DNS: " + e.javaClass.simpleName)
+    // At most one legacy DNS/HTTP worker can be stuck; never queue unbounded probes.
+    private val probeWorker = ThreadPoolExecutor(0, 1, 15L, TimeUnit.SECONDS,
+        SynchronousQueue<Runnable>())
+    private val legacyDnsWorker = ThreadPoolExecutor(0, 1, 15L, TimeUnit.SECONDS,
+        SynchronousQueue<Runnable>())
+    private val cleanupWorker = ThreadPoolExecutor(0, 1, 15L, TimeUnit.SECONDS,
+        SynchronousQueue<Runnable>())
+    private val directExecutor = java.util.concurrent.Executor { it.run() }
+
+    private suspend fun resolveDns(network: Network, host: String): Boolean =
+        if (Build.VERSION.SDK_INT >= 29) {
+            suspendCancellableCoroutine { cont ->
+                val cancellation = CancellationSignal()
+                cont.invokeOnCancellation { cancellation.cancel() }
+                try {
+                    DnsResolver.getInstance().query(network, host, DnsResolver.FLAG_EMPTY,
+                        directExecutor, cancellation, object : DnsResolver.Callback<List<InetAddress>> {
+                            override fun onAnswer(answer: List<InetAddress>, rcode: Int) {
+                                if (cont.isActive) cont.resume(rcode == 0 && answer.isNotEmpty())
+                            }
+                            override fun onError(error: DnsResolver.DnsException) {
+                                if (cont.isActive) cont.resume(false)
+                            }
+                        })
+                } catch (_: Exception) { if (cont.isActive) cont.resume(false) }
+            }
+        } else {
+            suspendCancellableCoroutine { cont ->
+                try {
+                    val task = legacyDnsWorker.submit {
+                        val ok = try { network.getAllByName(host).isNotEmpty() }
+                        catch (_: Exception) { false }
+                        if (cont.isActive) cont.resume(ok)
+                    }
+                    cont.invokeOnCancellation { task.cancel(true) }
+                } catch (_: RejectedExecutionException) {
+                    if (cont.isActive) cont.resume(false)
+                }
+            }
         }
-        var connection: HttpURLConnection? = null
-        try {
-            connection = network.openConnection(URL("https://$host/generate_204")) as HttpURLConnection
-            connection.connectTimeout = 2500
-            connection.readTimeout = 2500
-            connection.instanceFollowRedirects = false
-            val code = connection.responseCode
-            if (cm.activeNetwork != network)
-                ProbeResult("UNKNOWN", "Network changed during probe")
-            else if (code == 204)
-                ProbeResult("SUCCESS", "VPN DNS and HTTPS verified")
-            else ProbeResult("UNKNOWN", "Verification endpoint HTTP $code")
-        } catch (e: Exception) {
-            ProbeResult("UNKNOWN", "Tunnel HTTPS: " + e.javaClass.simpleName)
-        } finally { connection?.disconnect() }
+
+    private suspend fun request204(network: Network, host: String, started: Long): Int? =
+        suspendCancellableCoroutine { cont ->
+            val connectionRef = AtomicReference<HttpURLConnection?>()
+            try {
+                val task = probeWorker.submit {
+                    var code: Int? = null
+                    try {
+                        val remaining = VerificationPolicy.remaining(started, SystemClock.elapsedRealtime())
+                        if (remaining > 0 && cont.isActive) {
+                            val connection = network.openConnection(URL("https://$host/generate_204")) as HttpURLConnection
+                            connectionRef.set(connection)
+                            connection.connectTimeout = VerificationPolicy.httpTimeout(remaining)
+                            connection.readTimeout = VerificationPolicy.httpTimeout(remaining)
+                            connection.instanceFollowRedirects = false
+                            if (cont.isActive) code = connection.responseCode
+                        }
+                    } catch (_: Exception) {
+                        // A failed probe is UNKNOWN, not a server rejection.
+                    } finally {
+                        connectionRef.getAndSet(null)?.disconnect()
+                    }
+                    if (cont.isActive) cont.resume(code)
+                }
+                cont.invokeOnCancellation {
+                    task.cancel(true)
+                    connectionRef.get()?.let { connection ->
+                        try { cleanupWorker.execute { connection.disconnect() } }
+                        catch (_: RejectedExecutionException) { }
+                    }
+                }
+            } catch (_: RejectedExecutionException) {
+                if (cont.isActive) cont.resume(null)
+            }
+        }
+
+    /** Deadline covers visibility, DNS and HTTPS. Cancellation discards late results. */
+    suspend fun verify(context: Context): ProbeResult {
+        val started = SystemClock.elapsedRealtime()
+        return withTimeoutOrNull(VerificationPolicy.BUDGET_MS) {
+            val cm = manager(context)
+            var network = cm.activeNetwork
+            if (network == null || cm.getNetworkCapabilities(network)?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) != true) {
+                delay(500)
+                network = cm.activeNetwork
+            }
+            val vpn = network ?: return@withTimeoutOrNull ProbeResult("UNKNOWN", "No active network")
+            if (cm.getNetworkCapabilities(vpn)?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) != true)
+                return@withTimeoutOrNull ProbeResult("UNKNOWN", "App outside VPN or tunnel not yet visible")
+            val host = "connectivitycheck.gstatic.com"
+            val dnsStarted = SystemClock.elapsedRealtime()
+            val dnsOk = resolveDns(vpn, host)
+            val dnsMs = SystemClock.elapsedRealtime() - dnsStarted
+            if (!dnsOk) return@withTimeoutOrNull ProbeResult("UNKNOWN", "Tunnel DNS unavailable", dnsMs)
+            if (cm.activeNetwork != vpn)
+                return@withTimeoutOrNull ProbeResult("UNKNOWN", "VPN network changed during DNS", dnsMs)
+            val httpsStarted = SystemClock.elapsedRealtime()
+            val code = request204(vpn, host, started)
+            val httpsMs = SystemClock.elapsedRealtime() - httpsStarted
+            val sameNetwork = cm.activeNetwork == vpn &&
+                cm.getNetworkCapabilities(vpn)?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true
+            when {
+                !sameNetwork -> ProbeResult("UNKNOWN", "VPN network changed during probe", dnsMs, httpsMs)
+                VerificationPolicy.remaining(started, SystemClock.elapsedRealtime()) == 0L ->
+                    ProbeResult("UNKNOWN", "Verification deadline exceeded", dnsMs, httpsMs)
+                code == 204 -> ProbeResult("SUCCESS", "VPN DNS and HTTPS verified", dnsMs, httpsMs)
+                else -> ProbeResult("UNKNOWN", "HTTPS verification unavailable", dnsMs, httpsMs)
+            }
+        } ?: ProbeResult("UNKNOWN", "Verification deadline exceeded")
     }
+
 }
 
 object ConfigIdentity {
