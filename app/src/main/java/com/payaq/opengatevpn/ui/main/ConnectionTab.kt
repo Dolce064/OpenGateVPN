@@ -125,8 +125,7 @@ fun ConnectionTabContent(
                     ConnectionState.ERROR -> {
                         val config = viewModel.bestServerConfig
                         if (config != null) {
-                            viewModel.onConnectRequested()
-                            onConnectClicked(config)
+                            if (viewModel.onConnectRequested()) onConnectClicked(config)
                         }
                     }
                     ConnectionState.CONNECTED,
@@ -186,8 +185,7 @@ fun ConnectionTabContent(
                         // Single-shot: one attempt, then straight back to this
                         // banner on failure — no automatic retry chain.
                         viewModel.prepareManualRetry()
-                        viewModel.onConnectRequested()
-                        onConnectClicked(config)
+                        if (viewModel.onConnectRequested()) onConnectClicked(config)
                     }
                 },
                 onChangeServer = onNavigateToServers
