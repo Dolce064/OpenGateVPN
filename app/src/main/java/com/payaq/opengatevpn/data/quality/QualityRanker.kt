@@ -1,0 +1,49 @@
+package com.payaq.opengatevpn.data.quality
+
+import kotlin.math.pow
+
+/** All scores are ranking points, not calibrated probabilities. */
+object QualityRanker {
+    const val DAY = 86_400_000L
+    data class Observation(val result: String, val network: String, val timeMs: Long, val elapsedMs: Long)
+    data class Rating(val points: Double, val state: String, val successes: Int, val failures: Int, val lastMs: Long)
+    fun rate(observations: List<Observation>, network: String, now: Long, apiPoints: Double): Rating {
+        val relevant = observations.filter { it.result == "SUCCESS" || it.result == "FAILURE" }
+            .sortedByDescending { it.timeMs }
+        val successes = relevant.count { it.result == "SUCCESS" }
+        val failures = relevant.size - successes
+        val last = relevant.firstOrNull()
+        if (last == null) return Rating(35.0 + apiPoints.coerceIn(0.0, 100.0) * 0.3,
+            "UNVERIFIED", 0, 0, 0)
+        fun posterior(rows: List<Observation>, prior: Double, strength: Double): Double {
+            var success = 0.0
+            var total = 0.0
+            rows.forEach {
+                val weight = 2.0.pow(-(now - it.timeMs).coerceAtLeast(0L).toDouble() / DAY)
+                total += weight
+                if (it.result == "SUCCESS") success += weight
+            }
+            return (prior * strength + success) / (strength + total)
+        }
+        val overall = posterior(relevant, 0.7, 10.0)
+        val local = relevant.filter { network != "UNKNOWN" && it.network == network }
+        val localP = posterior(local, overall, 4.0)
+        val localLatest = local.firstOrNull()
+        val recentSuccess = relevant.filter { it.result == "SUCCESS" && now - it.timeMs <= DAY }
+        val latency = recentSuccess.map { it.elapsedMs }.filter { it > 0 }.sorted()
+        val speedPoints = if (latency.isEmpty()) 0.5 else 1.0 / (1.0 + latency[latency.size / 2] / 3000.0)
+        val mostRelevant = localLatest ?: last
+        val age = (now - mostRelevant.timeMs).coerceAtLeast(0)
+        val failed = mostRelevant.result == "FAILURE" && age < 30 * 60_000L
+        val state = when {
+            failed -> "FAILED"
+            mostRelevant.result == "SUCCESS" && age <= DAY -> "VERIFIED"
+            else -> "STALE"
+        }
+        val points = (70 * overall + 15 * localP + 10 * speedPoints + 5 * apiPoints.coerceIn(0.0,100.0)/100)
+        val freshness = 2.0.pow(-age.toDouble() / DAY)
+        val adjusted = (35 + apiPoints.coerceIn(0.0, 100.0)*0.3) * (1-freshness) + points * freshness
+        return Rating(if (failed) adjusted.coerceAtMost(25.0) else adjusted.coerceIn(0.0,100.0),
+            state, successes, failures, mostRelevant.timeMs)
+    }
+}
