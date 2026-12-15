@@ -11,6 +11,9 @@ object RetryPolicy {
         candidates.asSequence().filter {
             it.country == country && it.id !in tried && it.id !in cooling && !it.failed
         }.maxByOrNull { it.points }
+    fun attemptRemaining(attemptStarted: Long, sequenceStarted: Long, now: Long): Long =
+        minOf((ATTEMPT_TIMEOUT_MS - (now - attemptStarted).coerceAtLeast(0L)).coerceAtLeast(0L),
+            remaining(sequenceStarted, now))
     fun remaining(started: Long, now: Long): Long =
         (TOTAL_BUDGET_MS - (now - started).coerceAtLeast(0L)).coerceAtLeast(0L)
 }
