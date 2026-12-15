@@ -14,6 +14,13 @@ import java.io.StringReader
 class VpnManager(private val context: Context) {
 
     private var activeConfig: String? = null
+    private var attemptStartedAt: Long? = null
+
+    fun finishAttempt(): Long? {
+        val started = attemptStartedAt ?: return null
+        attemptStartedAt = null
+        return android.os.SystemClock.elapsedRealtime() - started
+    }
 
     /**
      * Launches the OpenVPN process for the given config.
@@ -23,6 +30,7 @@ class VpnManager(private val context: Context) {
     fun startVpn(base64ConfigString: String): Boolean {
         return try {
             activeConfig = base64ConfigString
+            attemptStartedAt = android.os.SystemClock.elapsedRealtime()
 
             val decodedBytes = Base64.decode(base64ConfigString, Base64.DEFAULT)
             var ovpnConfigText = String(decodedBytes, Charsets.UTF_8)
@@ -45,6 +53,7 @@ class VpnManager(private val context: Context) {
             profile.mUsername = "vpn"
             profile.mPassword = "vpn"
             profile.mProfileCreator = context.packageName
+            SplitTunnelSettings.applyTo(context, profile)
 
             setTemporaryProfile(context, profile)
             startOpenVpn(profile, context, "VPN Gate Connection", true)
@@ -67,6 +76,7 @@ class VpnManager(private val context: Context) {
             context.startService(disconnectIntent)
 
             activeConfig = null
+            attemptStartedAt = null
             true
         } catch (e: Exception) {
             Log.e(TAG, "stopVpn failed", e)
