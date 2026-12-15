@@ -223,11 +223,18 @@ public class VpnStatus {
     // Each app-launched temporary profile has a fresh UUID. Engine producers retain
     // their originating UUID; stale producers cannot publish to the shared state bus.
     private static String smartGateGeneration;
+    private static String lastEventGeneration;
     public static synchronized void beginSmartGateGeneration(String id) {
         smartGateGeneration = id;
     }
     public static synchronized String getSmartGateGeneration() {
         return smartGateGeneration;
+    }
+    public static synchronized String getLastEventGeneration() {
+        return lastEventGeneration;
+    }
+    public static synchronized boolean isSmartGateConnected() {
+        return isSmartGateGeneration(lastEventGeneration) && mLastLevel == ConnectionStatus.LEVEL_CONNECTED;
     }
     public static synchronized boolean isSmartGateGeneration(String id) {
         return id != null && id.equals(smartGateGeneration);
@@ -424,6 +431,7 @@ public class VpnStatus {
             return;
         }
 
+        lastEventGeneration = smartGateGeneration;
         mLaststate = state;
         mLaststatemsg = msg;
         mLastStateresid = resid;
