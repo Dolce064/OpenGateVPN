@@ -284,13 +284,12 @@ public class OpenVPNService extends VpnService implements StateListener, Callbac
     @Override
     public void onRevoke() {
         VpnStatus.logError(R.string.permission_revoked);
-        VpnStatus.updateStateString("USER_REVOKED", "", R.string.permission_revoked, ConnectionStatus.LEVEL_NOTCONNECTED);
         VpnStatus.invalidateSmartGateGeneration();
+        VpnStatus.updateStateString("USER_REVOKED", "", R.string.permission_revoked, ConnectionStatus.LEVEL_NOTCONNECTED);
         final long command = ++commandGeneration;
         mCommandHandler.post(() -> {
             if (command != commandGeneration || destroyed) return;
-            stopCurrentEngine();
-            endVpnService();
+            if (stopCurrentEngine()) endVpnService();
         });
     }
 
@@ -300,7 +299,11 @@ public class OpenVPNService extends VpnService implements StateListener, Callbac
     }
 
     public void openvpnStopped(OpenVPNThread source) {
-        if (source == mOpenVPNThread && !mStarting) endVpnService();
+        final long command = commandGeneration;
+        if (mCommandHandler != null) mCommandHandler.post(() -> {
+            if (destroyed || command != commandGeneration || source != mOpenVPNThread || mStarting) return;
+            if (stopCurrentEngine()) endVpnService();
+        });
     }
 
     private boolean isAlwaysActiveEnabled()
@@ -582,8 +585,8 @@ public class OpenVPNService extends VpnService implements StateListener, Callbac
         if (intent != null && (DISCONNECT_VPN.equals(intent.getAction()) || USER_DISCONNECT_VPN.equals(intent.getAction()))) {
             final boolean userStop = USER_DISCONNECT_VPN.equals(intent.getAction());
             if (userStop) {
-                VpnStatus.updateStateString("USER_STOP", "", R.string.state_noprocess, ConnectionStatus.LEVEL_NOTCONNECTED);
                 VpnStatus.invalidateSmartGateGeneration();
+                VpnStatus.updateStateString("USER_STOP", "", R.string.state_noprocess, ConnectionStatus.LEVEL_NOTCONNECTED);
             }
             final long command = ++commandGeneration;
             mIsUserDisconnect = true;
@@ -749,6 +752,8 @@ public class OpenVPNService extends VpnService implements StateListener, Callbac
             return;
         }
 
+        String requested = vp.getUUIDString();
+        if (intent != null && intent.hasExtra(EXTRA_PROFILEUUID) && !VpnStatus.isSmartGateGeneration(requested)) return;
         // Do not change the active profile until the preceding engine is confirmed stopped.
         mStarting = true;
         boolean stopped = stopCurrentEngine();
@@ -758,13 +763,10 @@ public class OpenVPNService extends VpnService implements StateListener, Callbac
             VpnStatus.updateStateString("ENGINE_STOP_TIMEOUT", "", R.string.state_noprocess, ConnectionStatus.LEVEL_NOTCONNECTED);
             return;
         }
-        String requested = vp.getUUIDString();
-        if (intent != null && intent.hasExtra(EXTRA_PROFILEUUID) && !VpnStatus.isSmartGateGeneration(requested)) {
-            stopSelf(startId);
-            return;
-        }
+        if (intent != null && intent.hasExtra(EXTRA_PROFILEUUID) && !VpnStatus.isSmartGateGeneration(requested)) return;
         if (intent == null || !intent.hasExtra(EXTRA_PROFILEUUID))
             VpnStatus.beginSmartGateGeneration(java.util.UUID.randomUUID().toString());
+        final String generation = VpnStatus.getSmartGateGeneration();
         mProfile = vp;
         ProfileManager.setConnectedVpnProfile(this, vp);
         VpnStatus.setConnectedVPNProfile(vp.getUUIDString());
@@ -791,7 +793,7 @@ public class OpenVPNService extends VpnService implements StateListener, Callbac
         // Open the Management Interface
         if (!useOpenVPN3) {
             // start a Thread that handles incoming messages of the management socket
-            OpenVpnManagementThread ovpnManagementThread = new OpenVpnManagementThread(mProfile, this);
+            OpenVpnManagementThread ovpnManagementThread = new OpenVpnManagementThread(mProfile, this, generation);
             if (ovpnManagementThread.openManagementInterface(this)) {
                 Thread mSocketManagerThread = new Thread(ovpnManagementThread, "OpenVPNManagementThread");
                 managementThread = mSocketManagerThread;
@@ -810,10 +812,10 @@ public class OpenVPNService extends VpnService implements StateListener, Callbac
             processThread = (Runnable) mOpenVPN3;
             mManagement = mOpenVPN3;
         } else {
-            processThread = new OpenVPNThread(this, argv, nativeLibraryDirectory, tmpDir);
+            processThread = new OpenVPNThread(this, argv, nativeLibraryDirectory, tmpDir, generation);
         }
 
-        if (destroyed || command != commandGeneration) {
+        if (destroyed || command != commandGeneration || !VpnStatus.isSmartGateGeneration(generation)) {
             stopCurrentEngine();
             return;
         }
