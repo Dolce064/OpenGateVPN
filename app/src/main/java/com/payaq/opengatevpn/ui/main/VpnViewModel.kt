@@ -35,7 +35,7 @@ import com.payaq.opengatevpn.data.quality.ConfigIdentity
 import com.payaq.opengatevpn.data.quality.AttemptTicket
 import com.payaq.opengatevpn.data.quality.Diagnostics
 import com.payaq.opengatevpn.data.quality.RetryPolicy
-import com.payaq.opengatevpn.data.vpn.SplitTunnelSettings
+import com.payaq.opengatevpn.data.quality.VerificationPolicy
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
@@ -121,6 +121,7 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
         verifyingTicket = null
         verificationJob?.cancel()
         if (ticket != null) {
+            if (connectionState == ConnectionState.CONNECTED) statusLabel = "VPN CONNECTED · INTERNET UNVERIFIED"
             addLog("VERIFY", "$reason · UNKNOWN")
             recordResult(ticket, "UNKNOWN", reason, ticket.elapsed())
         }
@@ -146,6 +147,10 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
         }
         if (connectAttempts == 0 && activeIntent in listOf(ConnectionIntent.CONNECT, ConnectionIntent.SWITCH))
             sequenceStartedMs = SystemClock.elapsedRealtime()
+        if (RetryPolicy.remaining(sequenceStartedMs, SystemClock.elapsedRealtime()) <= 0L) {
+            failConnection("Retry budget exceeded", "Connection time budget expired.", "No further attempt launched.")
+            return false
+        }
         launchPending = true
         beginAttempt()
         if (!vpnManager.startVpn(config)) {
@@ -206,31 +211,40 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
         val elapsed = ticket.elapsed()
         addLog("TIMING", "Tunnel established in ${elapsed}ms (checking internet)")
         recordResult(ticket, "TUNNEL_ONLY", "Handshake complete", elapsed)
-        val mode = SplitTunnelSettings.mode(appContext)
-        val selected = SplitTunnelSettings.packages(appContext)
-        val selfRouted = when (mode) {
-            "include" -> appContext.packageName in selected
-            "exclude" -> appContext.packageName !in selected
-            else -> true
-        }
-        if (!selfRouted) {
-            addLog("VERIFY", "App excluded by split tunneling · UNKNOWN")
-            recordResult(ticket, "UNKNOWN", "App excluded by split tunneling", elapsed)
+        if (!ticket.selfRouted) {
+            statusLabel = "VPN CONNECTED · INTERNET UNVERIFIED"
+            addLog("VERIFY", "App excluded by applied split tunneling · UNKNOWN")
+            recordResult(ticket, "UNKNOWN", "App excluded by applied split tunneling", elapsed)
             return
         }
         finishVerification("New connection")
         verifyingTicket = ticket
+        statusLabel = "VPN CONNECTED · CHECKING INTERNET"
+        val probeNetwork = NetworkQuality.snapshot(appContext)
+        val probeStarted = SystemClock.elapsedRealtime()
         verificationJob = viewModelScope.launch {
-            var result = NetworkQuality.verify(appContext)
-            if (result.reason == "App outside VPN or tunnel not yet visible") {
-                delay(500)
-                result = NetworkQuality.verify(appContext)
-            }
-            if (connectionState != ConnectionState.CONNECTED || verifyingTicket !== ticket) return@launch
+            val result = NetworkQuality.verify(appContext)
+            if (connectionState != ConnectionState.CONNECTED || verifyingTicket !== ticket ||
+                sessionTicket !== ticket) return@launch
+            val currentNetwork = NetworkQuality.snapshot(appContext)
+            val sameNetwork = probeNetwork == currentNetwork
+            val valid = VerificationPolicy.acceptsResult(ticket.generation,
+                VpnStatus.getSmartGateGeneration(), sameNetwork,
+                VerificationPolicy.remaining(probeStarted, SystemClock.elapsedRealtime()))
             verifyingTicket = null
             val total = ticket.elapsed()
-            addLog("VERIFY", "${result.reason} · ${total}ms · ${result.result}")
-            recordResult(ticket, result.result, result.reason, total)
+            val success = valid && result.result == "SUCCESS"
+            val reason = if (!valid) "Verification expired or connection changed" else result.reason
+            val timing = "DNS=${result.dnsMs ?: "?"}ms HTTPS=${result.httpsMs ?: "?"}ms"
+            statusLabel = if (success) "VPN INTERNET VERIFIED" else "VPN CONNECTED · INTERNET UNVERIFIED"
+            val outcome = if (success) "SUCCESS" else "UNKNOWN"
+            addLog("VERIFY", "$reason · ${total}ms · $outcome · $timing")
+            // Internet reachability and network-specific learning are distinct. Do not
+            // attribute a successful probe to a different or unknown starting network.
+            val attributable = ticket.network.validated && ticket.network == currentNetwork
+            val recorded = if (success && attributable) "SUCCESS" else "UNKNOWN"
+            recordResult(ticket, recorded,
+                if (success && !attributable) "Internet verified; starting network uncertain" else reason, total)
         }
     }
 
@@ -441,6 +455,8 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
     }
     private fun refreshNetwork() {
         mainHandler.post {
+            val immediate = NetworkQuality.snapshot(appContext)
+            if (immediate != lastNetwork) finishVerification("Underlying network changed")
             networkRefreshJob?.cancel()
             networkRefreshJob = viewModelScope.launch {
                 delay(750L)
@@ -585,7 +601,7 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
         ConnectionState.IDLE -> "GATEWAY READY"
         ConnectionState.CONNECTING -> "CONNECTING..."
         ConnectionState.RECONNECTING -> "RECONNECTING..."
-        ConnectionState.CONNECTED -> "SECURE TUNNEL ACTIVE"
+        ConnectionState.CONNECTED -> "VPN CONNECTED · INTERNET UNVERIFIED"
         ConnectionState.PAUSED -> "PAUSED · TAP TO RESUME"
         ConnectionState.DISCONNECTED -> "DISCONNECTED"
         ConnectionState.ERROR -> "SERVER UNREACHABLE · TAP TO RETRY"
@@ -623,7 +639,7 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
      * Fail over to an untried eligible gateway in the same country, with bounded
      * time and attempt limits. Never weaken authentication or run parallel tunnels.
      */
-    private fun scheduleConnectRetry(headline: String, detail: String, dropLogLine: String) {
+    private fun scheduleConnectRetry(headline: String, detail: String, dropLogLine: String, attributable: Boolean = false) {
         if (!launchPending && connectionState != ConnectionState.CONNECTED) return
         if (connectionState == ConnectionState.CONNECTED && sessionTicket == null) {
             failConnection(headline, detail, "Untracked recovered session ended; reconnect manually.")
@@ -634,7 +650,7 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
             startSequence()
             endSession(headline, true)
         }
-        finishFailed(headline, true)
+        finishFailed(headline, attributable)
         launchPending = false
         connectionWatchdogJob?.cancel()
         if (!NetworkQuality.available(appContext)) {
@@ -706,6 +722,11 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
             stopRequested(if (state == "USER_REVOKED") "VPN permission revoked" else "Stopped from notification", false)
             return
         }
+        if (state == "ENGINE_STOP_TIMEOUT") {
+            if (launchPending || connectionState == ConnectionState.CONNECTED)
+                failConnection("VPN engine stop timeout", "Previous VPN process did not stop in time.", "Local engine timeout; retry cancelled.")
+            return
+        }
         val event = classifyEvent(state, level)
         if ((launchPending || connectionState == ConnectionState.CONNECTED) && event != VpnEvent.OTHER) {
             addLog("ENGINE", "${state.orEmpty().take(48).filter { it.isLetterOrDigit() || it == '_' }} · ${level?.name ?: event.name}")
@@ -721,6 +742,10 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
                     connectionState in listOf(ConnectionState.SEARCHING_NODES, ConnectionState.RECONNECTING)
                 if (!launchPending && !reattaching && connectionState != ConnectionState.CONNECTED) return
                 if (connectionState == ConnectionState.CONNECTED) return
+                if (launchPending && RetryPolicy.remaining(sequenceStartedMs, SystemClock.elapsedRealtime()) <= 0L) {
+                    failConnection("Retry budget exceeded", "Tunnel established after the connection deadline.", "Late tunnel result discarded.")
+                    return
+                }
                 launchPending = false
                 // Probe only a newly launched attempt; reattached sessions have no ticket.
                 val wasRetrying = connectAttempts > 0 || activeIntent == ConnectionIntent.AUTO_RETRY
@@ -729,7 +754,7 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
                 vpnStatus = "Connected · ${selectedServer?.countryLong ?: "Gateway"}"
                 addLog(
                     "CONNECTED",
-                    "Secure tunnel active → ${selectedServer?.countryLong ?: "?"} (${selectedServer?.ip ?: "?"})" +
+                    "VPN tunnel established → ${selectedServer?.countryLong ?: "?"} (${selectedServer?.ip ?: "?"})" +
                             if (wasRetrying) " — succeeded on retry." else "."
                 )
             }
@@ -776,7 +801,8 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
                 scheduleConnectRetry(
                     "Handshake Rejected by Gateway",
                     "The volunteer host at ${selectedServer?.ip ?: "remote"} rejected authentication or the TLS handshake (${state ?: "AUTH_FAILED"}).",
-                    "Handshake rejected by remote node: ${state ?: "AUTH_FAILED"}."
+                    "Authentication failed: ${state ?: "AUTH_FAILED"}.",
+                    attributable = true
                 )
             }
 
