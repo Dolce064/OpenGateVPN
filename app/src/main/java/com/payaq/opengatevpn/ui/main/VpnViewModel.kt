@@ -727,12 +727,10 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
         val currentActiveIp = selectedServer?.ip
         val currentInFetched = currentActiveIp?.let { serverLookup[it] }
 
-        if (isTunnelActive) {
+        if (isTunnelActive || connectionState in listOf(ConnectionState.CONNECTED, ConnectionState.CONNECTING,
+                ConnectionState.RECONNECTING, ConnectionState.PAUSED)) {
             // Preserve the running connection's profile exactly: refresh must never
             // swap the config a pause/resume would later reuse mid-tunnel.
-            if (currentInFetched != null) {
-                selectedServer = currentInFetched
-            }
             addLog(
                 "READY",
                 "Directory updated in ${fetchDurationMs}ms — ${fetched.size} nodes " +
