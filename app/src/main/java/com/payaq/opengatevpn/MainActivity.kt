@@ -71,33 +71,17 @@ class MainActivity : ComponentActivity() {
         val config = viewModel.pendingConfig
         viewModel.pendingConfig = null
 
-        if (result.resultCode == RESULT_OK && config != null) {
-            viewModel.onConnectRequested()
-            if (!viewModel.vpnManager.startVpn(config)) {
-                // Config died between request and grant — fail visibly, not via watchdog.
-                viewModel.onLaunchFailed()
-            }
-        } else if (result.resultCode != RESULT_OK) {
-            // User denied / dismissed the VPN permission dialog.
-            viewModel.onPermissionDenied()
-        } else {
-            // Granted but no pending config (e.g., selection changed mid-dialog).
-            viewModel.onPermissionDenied()
-        }
+        if (config == null) return // cancelled or superseded request
+        if (result.resultCode == RESULT_OK) viewModel.launchVpn(config)
+        else viewModel.onPermissionDenied()
     }
 
     private fun checkPermissionAndConnect(configBase64: String) {
-        viewModel.pendingConfig = configBase64
+        if (viewModel.pendingConfig != null) return
         val intent = VpnService.prepare(this)
-
         if (intent != null) {
-            // Needs user permission: Show system dialog
+            viewModel.pendingConfig = configBase64
             vpnPermissionLauncher.launch(intent)
-        } else {
-            // Already granted: Connect directly
-            if (!viewModel.vpnManager.startVpn(configBase64)) {
-                viewModel.onLaunchFailed()
-            }
-        }
+        } else viewModel.launchVpn(configBase64)
     }
 }
