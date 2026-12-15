@@ -1048,7 +1048,10 @@ public class OpenVPNService extends VpnService implements StateListener, Callbac
         }
         //VpnStatus.logInfo(String.format("Always active %s", isAlwaysOn() ? "on" : "off"));
 
-        setAllowedVpnPackages(builder);
+        if (!setAllowedVpnPackages(builder)) {
+            VpnStatus.logError("No selected apps remain available. Select installed apps before connecting.");
+            return null;
+        }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP_MR1) {
             // VPN always uses the default network
             builder.setUnderlyingNetworks(null);
@@ -1178,7 +1181,7 @@ public class OpenVPNService extends VpnService implements StateListener, Callbac
         }
     }
 
-    private void setAllowedVpnPackages(Builder builder) {
+    private boolean setAllowedVpnPackages(Builder builder) {
         boolean atLeastOneAllowedApp = false;
 
         for (String pkg : mProfile.mAllowedAppsVpn) {
@@ -1190,18 +1193,13 @@ public class OpenVPNService extends VpnService implements StateListener, Callbac
                     atLeastOneAllowedApp = true;
                 }
             } catch (PackageManager.NameNotFoundException e) {
-                mProfile.mAllowedAppsVpn.remove(pkg);
                 VpnStatus.logInfo(R.string.app_no_longer_exists, pkg);
             }
         }
 
+        // Never silently expand or substitute an empty include policy.
         if (!mProfile.mAllowedAppsVpnAreDisallowed && !atLeastOneAllowedApp) {
-            VpnStatus.logDebug(R.string.no_allowed_app, getPackageName());
-            try {
-                builder.addAllowedApplication(getPackageName());
-            } catch (PackageManager.NameNotFoundException e) {
-                VpnStatus.logError("This should not happen: " + e.getLocalizedMessage());
-            }
+            return false;
         }
 
         if (mProfile.mAllowedAppsVpnAreDisallowed) {
@@ -1214,6 +1212,7 @@ public class OpenVPNService extends VpnService implements StateListener, Callbac
             builder.allowBypass();
             VpnStatus.logDebug("Apps may bypass VPN");
         }
+        return true;
     }
 
     public void addDNS(String dns) {
