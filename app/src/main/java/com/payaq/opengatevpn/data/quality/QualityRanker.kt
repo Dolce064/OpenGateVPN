@@ -25,7 +25,8 @@ object QualityRanker {
             var success = 0.0
             var total = 0.0
             rows.forEach {
-                val weight = 2.0.pow(-(now - it.timeMs).coerceAtLeast(0L).toDouble() / DAY)
+                val halfLife = if (it.result == "FAILURE") 6 * 60 * 60_000L else DAY
+                val weight = 2.0.pow(-(now - it.timeMs).coerceAtLeast(0L).toDouble() / halfLife)
                 total += weight
                 if (it.result == "SUCCESS") success += weight
             }
@@ -59,7 +60,9 @@ object QualityRanker {
         val points = (60 * overall + 15 * localP + 10 * speedPoints + 10 * stability +
             5 * apiPoints.coerceIn(0.0,100.0)/100)
         val freshness = 2.0.pow(-age.toDouble() / DAY)
-        val adjusted = (35 + apiPoints.coerceIn(0.0, 100.0)*0.3) * (1-freshness) + points * freshness
+        val recentLocalFailures = local.count { it.result == "FAILURE" && now - it.timeMs in 0..(2 * 60 * 60_000L) }
+        val penalty = if (localLatest?.result == "FAILURE") minOf(15.0, 5.0 * recentLocalFailures) else 0.0
+        val adjusted = (35 + apiPoints.coerceIn(0.0, 100.0)*0.3) * (1-freshness) + points * freshness - penalty
         return Rating(if (failed) adjusted.coerceAtMost(25.0) else adjusted.coerceIn(0.0,100.0),
             state, successes, failures, relevant.firstOrNull { it.result == "SUCCESS" }?.timeMs ?: 0L)
     }
