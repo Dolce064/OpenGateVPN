@@ -54,8 +54,12 @@ public class OpenVpnManagementThread implements Runnable, OpenVPNManagement {
     private transient Connection mCurrentProxyConnection;
 
     public OpenVpnManagementThread(VpnProfile profile, OpenVPNService openVpnService) {
+        this(profile, openVpnService, VpnStatus.getSmartGateGeneration());
+    }
+
+    public OpenVpnManagementThread(VpnProfile profile, OpenVPNService openVpnService, String generation) {
         mProfile = profile;
-        generation = VpnStatus.getSmartGateGeneration();
+        this.generation = generation;
         mOpenVPNService = openVpnService;
         mResumeHandler = new Handler(openVpnService.getMainLooper());
 
