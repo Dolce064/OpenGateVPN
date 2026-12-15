@@ -66,7 +66,8 @@ enum class SortCriteria {
 data class LogEntry(
     val timestamp: Long = System.currentTimeMillis(),
     val event: String,
-    val detail: String
+    val detail: String,
+    val id: String = java.util.UUID.randomUUID().toString()
 )
 
 class VpnViewModel(application: Application) : AndroidViewModel(application) {
