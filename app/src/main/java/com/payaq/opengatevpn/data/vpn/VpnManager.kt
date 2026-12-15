@@ -9,6 +9,7 @@ import de.blinkt.openvpn.core.OpenVPNService
 import de.blinkt.openvpn.core.ProfileManager
 import de.blinkt.openvpn.core.ProfileManager.setTemporaryProfile
 import de.blinkt.openvpn.core.VPNLaunchHelper.startOpenVpn
+import de.blinkt.openvpn.core.VpnStatus
 import java.io.StringReader
 import com.payaq.opengatevpn.data.quality.AttemptTicket
 import com.payaq.opengatevpn.data.quality.NetworkQuality
@@ -57,10 +58,12 @@ class VpnManager(private val context: Context) {
             SplitTunnelSettings.applyTo(context, profile)
 
             setTemporaryProfile(context, profile)
+            VpnStatus.beginSmartGateGeneration(profile.uuidString)
             startOpenVpn(profile, context, "VPN Gate Connection", true)
             true
 
         } catch (e: Exception) {
+            VpnStatus.invalidateSmartGateGeneration()
             Log.e(TAG, "startVpn failed to parse/launch config", e)
             false
         }
@@ -69,6 +72,7 @@ class VpnManager(private val context: Context) {
     /** @return true if a stop request was dispatched to the service. */
     fun stopVpn(): Boolean {
         return try {
+            VpnStatus.invalidateSmartGateGeneration()
             ProfileManager.setConntectedVpnProfileDisconnected(context)
 
             val disconnectIntent = Intent(context, OpenVPNService::class.java).apply {
@@ -86,6 +90,7 @@ class VpnManager(private val context: Context) {
     }
 
     fun clearActiveConfig() {
+        VpnStatus.invalidateSmartGateGeneration()
         activeConfig = null
     }
 
