@@ -71,10 +71,10 @@ class VpnGateApi {
                     if (ip.isBlank()) continue
 
                     val ping = tokens[3].toIntOrNull() ?: -1
-                    if (ping <= 0 || ping > 600) continue
+                    // Directory latency is advisory, not a validity gate.
 
                     val speed = tokens[4].toLongOrNull() ?: 0L
-                    if (speed <= 0) continue
+                    // Unknown directory speed does not prove failure.
 
                     val server = VpnServer(
                         hostName = tokens[0],
