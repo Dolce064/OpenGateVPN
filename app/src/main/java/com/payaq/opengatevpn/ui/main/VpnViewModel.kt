@@ -84,6 +84,7 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
     private var verificationJob: Job? = null
     private var verifyingTicket: AttemptTicket? = null
     private var verificationNetwork: com.payaq.opengatevpn.data.quality.NetworkSnapshot? = null
+    private var verifiedNetwork: com.payaq.opengatevpn.data.quality.NetworkSnapshot? = null
     private var attemptStartedMs = 0L
     private var sessionTicket: AttemptTicket? = null
     private var sessionStartedMs = 0L
@@ -132,6 +133,7 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
 
     private fun endSession(reason: String, dropped: Boolean) {
         finishVerification(reason)
+        verifiedNetwork = null
         val ticket = sessionTicket ?: return
         sessionTicket = null
         val duration = (SystemClock.elapsedRealtime() - sessionStartedMs).coerceAtLeast(0L)
@@ -242,6 +244,7 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
             val success = valid && result.result == "SUCCESS"
             val reason = if (!valid) "Verification expired or connection changed" else result.reason
             val timing = "DNS=${result.dnsMs ?: "?"}ms HTTPS=${result.httpsMs ?: "?"}ms"
+            verifiedNetwork = if (success) currentNetwork else null
             statusLabel = if (success) "VPN INTERNET VERIFIED" else "VPN CONNECTED · INTERNET UNVERIFIED"
             val outcome = if (success) "SUCCESS" else "UNKNOWN"
             addLog("VERIFY", "$reason · ${total}ms · $outcome · $timing")
@@ -462,6 +465,11 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
     private fun refreshNetwork() {
         mainHandler.post {
             val immediate = NetworkQuality.snapshot(appContext)
+            if (verifiedNetwork?.let { it != immediate } == true) {
+                verifiedNetwork = null
+                if (connectionState == ConnectionState.CONNECTED) statusLabel = "VPN CONNECTED · INTERNET UNVERIFIED"
+                addLog("VERIFY", "Network changed since last verification · UNKNOWN")
+            }
             if (verificationNetwork?.let { it != immediate } == true)
                 finishVerification("Underlying network changed")
             networkRefreshJob?.cancel()
