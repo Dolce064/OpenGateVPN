@@ -29,3 +29,10 @@
 - SAVE LOGS via Android document picker and COPY include app-only diagnostics and last crash stack; CLEAR removes both local histories. Export is user-initiated; no automatic upload. Server endpoints and timestamps can appear in logs; review before sharing. Exported files must be deleted separately.
 - Typed engine statuses, fixed DISCONNECTED string fallback, network-change debounce and reranking without forcibly switching an active tunnel, recent repeated local-failure penalty, cached successful config validation during process lifetime.
 - Retained v0.3 timing limits and encryption: existing measurements are too sparse to justify reducing handshake timeouts. No first-attempt success or speed improvement claimed yet. Device and build validation pending.
+
+## v0.5-alpha.1 (internal)
+- Disable automatic backup and exclude all supported private storage domains for legacy backup, cloud backup and device transfer.
+- Release builds require explicit local release signing credentials and keystore; debug builds remain unchanged. No release key generated or uploaded.
+- Validate available selected apps before launch; keep saved selections intact. Empty include mode is rejected both before launch and during TUN setup, with no fallback to the VPN app. Deleted exclude selections are ignored until reselected/reconnected; actual device behavior still needs testing.
+- Unit tests for routing selection and static backup/signing checks. CI checks the release signing guard in the absence of a key. No claim of device routing or OEM backup verification.
+- Pending: alpha.2 service ownership and generation handling, final config validation, later alpha stages, physical-device and release signing verification.
