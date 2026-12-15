@@ -10,17 +10,16 @@ import de.blinkt.openvpn.core.ProfileManager
 import de.blinkt.openvpn.core.ProfileManager.setTemporaryProfile
 import de.blinkt.openvpn.core.VPNLaunchHelper.startOpenVpn
 import java.io.StringReader
+import com.payaq.opengatevpn.data.quality.AttemptTicket
+import com.payaq.opengatevpn.data.quality.NetworkQuality
+import com.payaq.opengatevpn.data.quality.ConfigIdentity
 
 class VpnManager(private val context: Context) {
 
     private var activeConfig: String? = null
-    private var attemptStartedAt: Long? = null
+    private var attemptTicket: AttemptTicket? = null
 
-    fun finishAttempt(): Long? {
-        val started = attemptStartedAt ?: return null
-        attemptStartedAt = null
-        return android.os.SystemClock.elapsedRealtime() - started
-    }
+    fun takeAttempt(): AttemptTicket? = attemptTicket.also { attemptTicket = null }
 
     /**
      * Launches the OpenVPN process for the given config.
@@ -30,7 +29,9 @@ class VpnManager(private val context: Context) {
     fun startVpn(base64ConfigString: String): Boolean {
         return try {
             activeConfig = base64ConfigString
-            attemptStartedAt = android.os.SystemClock.elapsedRealtime()
+            attemptTicket = AttemptTicket(base64ConfigString, android.os.SystemClock.elapsedRealtime(),
+                System.currentTimeMillis(), NetworkQuality.snapshot(context))
+            require(ConfigIdentity.valid(base64ConfigString)) { "Invalid VPN configuration" }
 
             val decodedBytes = Base64.decode(base64ConfigString, Base64.DEFAULT)
             var ovpnConfigText = String(decodedBytes, Charsets.UTF_8)
@@ -76,7 +77,7 @@ class VpnManager(private val context: Context) {
             context.startService(disconnectIntent)
 
             activeConfig = null
-            attemptStartedAt = null
+            attemptTicket = null
             true
         } catch (e: Exception) {
             Log.e(TAG, "stopVpn failed", e)
