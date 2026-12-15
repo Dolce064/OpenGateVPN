@@ -35,6 +35,7 @@ public class OpenVpnManagementThread implements Runnable, OpenVPNManagement {
     private final Handler mResumeHandler;
     private LocalSocket mSocket;
     private VpnProfile mProfile;
+    private final String generation;
     private OpenVPNService mOpenVPNService;
     private LinkedList<FileDescriptor> mFDList = new LinkedList<>();
     private LocalServerSocket mServerSocket;
@@ -54,6 +55,7 @@ public class OpenVpnManagementThread implements Runnable, OpenVPNManagement {
 
     public OpenVpnManagementThread(VpnProfile profile, OpenVPNService openVpnService) {
         mProfile = profile;
+        generation = VpnStatus.getSmartGateGeneration();
         mOpenVPNService = openVpnService;
         mResumeHandler = new Handler(openVpnService.getMainLooper());
 
@@ -222,7 +224,7 @@ public class OpenVpnManagementThread implements Runnable, OpenVPNManagement {
     private String processInput(String pendingInput) {
 
 
-        while (!mShuttingDown && pendingInput.contains("\n")) {
+        while (!mShuttingDown && VpnStatus.isSmartGateGeneration(generation) && pendingInput.contains("\n")) {
             String[] tokens = pendingInput.split("\\r?\\n", 2);
             processCommand(tokens[0]);
             if (tokens.length == 1)
@@ -361,7 +363,7 @@ public class OpenVpnManagementThread implements Runnable, OpenVPNManagement {
         int waittime = Integer.parseInt(argument.split(":")[1]);
         if (shouldBeRunning()) {
             if (waittime > 1)
-                VpnStatus.updateStateString("CONNECTRETRY", String.valueOf(waittime),
+                VpnStatus.updateStateForGeneration(generation, "CONNECTRETRY", String.valueOf(waittime),
                         R.string.state_waitconnectretry, ConnectionStatus.LEVEL_CONNECTING_NO_SERVER_REPLY_YET);
             mResumeHandler.postDelayed(mResumeHoldRunnable, waittime * 1000L);
             if (waittime > 5)
@@ -370,13 +372,13 @@ public class OpenVpnManagementThread implements Runnable, OpenVPNManagement {
                 VpnStatus.logDebug(R.string.state_waitconnectretry, String.valueOf(waittime));
 
         } else {
-            VpnStatus.updateStatePause(lastPauseReason);
+            VpnStatus.updatePauseForGeneration(generation, lastPauseReason);
         }
     }
 
     private void releaseHoldCmd() {
         mResumeHandler.removeCallbacks(mResumeHoldRunnable);
-        if (mShuttingDown || !mWaitingForRelease) return;
+        if (mShuttingDown || !mWaitingForRelease || !VpnStatus.isSmartGateGeneration(generation)) return;
         long now = android.os.SystemClock.elapsedRealtime();
         long elapsed = now - mLastHoldRelease;
         if (mLastHoldRelease != 0 && elapsed < 3000L) {
@@ -464,9 +466,9 @@ public class OpenVpnManagementThread implements Runnable, OpenVPNManagement {
         String currentstate = args[1];
 
         if (args[2].equals(",,"))
-            VpnStatus.updateStateString(currentstate, "");
+            VpnStatus.updateStateForGeneration(generation, currentstate, "");
         else
-            VpnStatus.updateStateString(currentstate, args[2]);
+            VpnStatus.updateStateForGeneration(generation, currentstate, args[2]);
     }
 
     private void processByteCount(String argument) {
@@ -475,7 +477,7 @@ public class OpenVpnManagementThread implements Runnable, OpenVPNManagement {
         long in = Long.parseLong(argument.substring(0, comma));
         long out = Long.parseLong(argument.substring(comma + 1));
 
-        VpnStatus.updateByteCount(in, out);
+        VpnStatus.updateBytesForGeneration(generation, in, out);
 
     }
 
@@ -674,7 +676,7 @@ public class OpenVpnManagementThread implements Runnable, OpenVPNManagement {
     }
 
     private void proccessPWFailed(String needed, String args) {
-        VpnStatus.updateStateString("AUTH_FAILED", needed + args, R.string.state_auth_failed, ConnectionStatus.LEVEL_AUTH_FAILED);
+        VpnStatus.updateStateForGeneration(generation, "AUTH_FAILED", needed + args, R.string.state_auth_failed, ConnectionStatus.LEVEL_AUTH_FAILED);
     }
 
     @Override
@@ -704,7 +706,7 @@ public class OpenVpnManagementThread implements Runnable, OpenVPNManagement {
         else
             // If signalusr1 is called update the state string
             // if there is another for stopping
-            VpnStatus.updateStatePause(lastPauseReason);
+            VpnStatus.updatePauseForGeneration(generation, lastPauseReason);
     }
 
     public void reconnect() {
