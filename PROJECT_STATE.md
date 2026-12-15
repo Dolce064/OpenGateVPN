@@ -23,3 +23,9 @@
 - Room schema unchanged; new event types in existing observations. Ranking weights remain experimental. Unit tests expanded.
 - Existing VPN engine, certificates, encryption, and split routing unchanged. No parallel probes or server sweeps.
 - Build and device operation of v0.3 not yet verified; next check failover, cancellation, verified status and session events. Underlying network inference and attribution remain conservative.
+
+## v0.4
+- Bounded local diagnostics (last 400 entries), persisted asynchronously in private no-backup storage. Last Java/Kotlin uncaught exception stack saved separately; native crashes and abrupt kills may not produce this stack, and queued log writes may be lost.
+- SAVE LOGS via Android document picker and COPY include app-only diagnostics and last crash stack; CLEAR removes both local histories. Export is user-initiated; no automatic upload. Server endpoints and timestamps can appear in logs; review before sharing. Exported files must be deleted separately.
+- Typed engine statuses, fixed DISCONNECTED string fallback, network-change debounce and reranking without forcibly switching an active tunnel, recent repeated local-failure penalty, cached successful config validation during process lifetime.
+- Retained v0.3 timing limits and encryption: existing measurements are too sparse to justify reducing handshake timeouts. No first-attempt success or speed improvement claimed yet. Device and build validation pending.
