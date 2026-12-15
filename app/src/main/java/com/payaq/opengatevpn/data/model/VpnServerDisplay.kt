@@ -27,7 +27,11 @@ data class VpnServerDisplay(
     val overallRankScore: Double,
     /** 0..1 likelihood this is a home connection rather than a datacenter. */
     val residentialScore: Float,
-    val isResidential: Boolean
+    val isResidential: Boolean,
+    val verificationState: String = "UNVERIFIED",
+    val successfulAttempts: Int = 0,
+    val failedAttempts: Int = 0,
+    val lastVerifiedAt: Long = 0L
 )
 
 // Quality model: the feed's numbers are self-reported and sometimes wrong, so
