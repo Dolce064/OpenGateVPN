@@ -1,0 +1,188 @@
+package com.payaq.opengatevpn.data.quality
+
+import android.content.Context
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.os.SystemClock
+import android.util.Base64
+import com.payaq.opengatevpn.data.model.VpnServer
+import com.payaq.opengatevpn.data.model.VpnServerDisplay
+import com.payaq.opengatevpn.data.model.toDisplay
+import de.blinkt.openvpn.core.ConfigParser
+import java.io.StringReader
+import java.net.Inet4Address
+import java.net.Inet6Address
+import java.net.URL
+import java.net.HttpURLConnection
+import java.security.MessageDigest
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import org.json.JSONObject
+
+data class NetworkSnapshot(val network: Network?, val type: String, val validated: Boolean)
+data class AttemptTicket(val config: String, val startedMs: Long, val wallMs: Long, val network: NetworkSnapshot) {
+    fun elapsed() = SystemClock.elapsedRealtime() - startedMs
+}
+data class ProbeResult(val result: String, val reason: String)
+
+object NetworkQuality {
+    private fun manager(context: Context) = context.getSystemService(ConnectivityManager::class.java)
+    fun snapshot(context: Context): NetworkSnapshot {
+        val cm = manager(context)
+        val network = cm.activeNetwork
+        val caps = cm.getNetworkCapabilities(network)
+        if (network == null || caps == null || caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN))
+            return NetworkSnapshot(null, "UNKNOWN", false)
+        val type = when {
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> "WIFI"
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> "CELL"
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> "ETHERNET"
+            else -> "OTHER"
+        }
+        val addresses = cm.getLinkProperties(network)?.linkAddresses.orEmpty()
+        val ip = when {
+            addresses.any { it.address is Inet4Address } && addresses.any { it.address is Inet6Address } -> "DUAL"
+            addresses.any { it.address is Inet4Address } -> "V4"
+            addresses.any { it.address is Inet6Address } -> "V6"
+            else -> "UNKNOWN"
+        }
+        return NetworkSnapshot(network, "$type-$ip", caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED))
+    }
+    fun stillUsable(context: Context, snapshot: NetworkSnapshot): Boolean {
+        if (!snapshot.validated || snapshot.network == null) return false
+        val cm = manager(context)
+        val active = cm.activeNetwork
+        val caps = cm.getNetworkCapabilities(snapshot.network) ?: return false
+        return (active == snapshot.network || cm.getNetworkCapabilities(active)?.hasTransport(
+            NetworkCapabilities.TRANSPORT_VPN) == true) &&
+            caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+    }
+    /** Only verify through the active VPN network; never silently use ordinary internet. */
+    suspend fun verify(context: Context): ProbeResult = withContext(Dispatchers.IO) {
+        val cm = manager(context)
+        val network = cm.activeNetwork ?: return@withContext ProbeResult("UNKNOWN", "No active network")
+        if (cm.getNetworkCapabilities(network)?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) != true)
+            return@withContext ProbeResult("UNKNOWN", "App outside VPN or tunnel not yet visible")
+        val host = "connectivitycheck.gstatic.com"
+        try {
+            if (network.getAllByName(host).isEmpty())
+                return@withContext ProbeResult("UNKNOWN", "Tunnel DNS returned no address")
+        } catch (e: Exception) {
+            return@withContext ProbeResult("UNKNOWN", "Tunnel DNS: " + e.javaClass.simpleName)
+        }
+        var connection: HttpURLConnection? = null
+        try {
+            connection = network.openConnection(URL("https://$host/generate_204")) as HttpURLConnection
+            connection.connectTimeout = 2500
+            connection.readTimeout = 2500
+            connection.instanceFollowRedirects = false
+            val code = connection.responseCode
+            if (cm.activeNetwork != network)
+                ProbeResult("UNKNOWN", "Network changed during probe")
+            else if (code == 204)
+                ProbeResult("SUCCESS", "VPN DNS and HTTPS verified")
+            else ProbeResult("UNKNOWN", "Verification endpoint HTTP $code")
+        } catch (e: Exception) {
+            ProbeResult("UNKNOWN", "Tunnel HTTPS: " + e.javaClass.simpleName)
+        } finally { connection?.disconnect() }
+    }
+}
+
+object ConfigIdentity {
+    fun hash(config: String): String {
+        val bytes = try { Base64.decode(config, Base64.DEFAULT) } catch (_: Exception) { config.toByteArray() }
+        return MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") {
+            "%02x".format(it.toInt() and 255)
+        }
+    }
+    fun key(server: VpnServer) = server.hostName + "|" + server.ip + "|" + hash(server.openVpnConfigDataBase64)
+    fun valid(config: String): Boolean = try {
+        if (config.length > 500_000) false else {
+            val text = String(Base64.decode(config, Base64.DEFAULT), Charsets.UTF_8)
+            val forbidden = setOf("up", "down", "route-up", "route-pre-down", "ipchange", "plugin",
+                "script-security", "management", "management-client", "management-external-key",
+                "tls-verify", "auth-user-pass-verify", "client-connect", "client-disconnect",
+                "learn-address", "config", "cd", "chroot", "daemon", "log", "log-append",
+                "status", "writepid", "setenv", "setenv-safe")
+            val directives = text.lineSequence().map { it.trim() }
+                .filter { it.isNotEmpty() && !it.startsWith("#") && !it.startsWith(";") }
+                .map { it.substringBefore(' ').substringBefore('\t').lowercase().removePrefix("--") }
+                .toSet()
+            if (directives.any { it in forbidden } || "remote" !in directives || "<ca>" !in directives) false
+            else {
+                val parser = ConfigParser()
+                parser.parseConfig(StringReader(text))
+                parser.convertProfile()
+                true
+            }
+        }
+    } catch (_: Exception) { false }
+}
+
+class QualityRepository(private val context: Context) {
+    private val store get() = QualityDb.get(context).store()
+    suspend fun record(key: String, ticket: AttemptTicket, result: String, reason: String, elapsed: Long) =
+        withContext(Dispatchers.IO) {
+            store.add(QualityDb.Attempt().apply {
+                configKey = key; network = ticket.network.type; this.result = result
+                this.reason = reason; timeMs = ticket.wallMs; elapsedMs = elapsed
+            })
+            store.prune(System.currentTimeMillis() - 14 * QualityRanker.DAY)
+        }
+    suspend fun rank(servers: List<VpnServer>, network: String): List<VpnServerDisplay> =
+        withContext(Dispatchers.Default) {
+            val now = System.currentTimeMillis()
+            val history = withContext(Dispatchers.IO) { store.recent(now - 14 * QualityRanker.DAY) }
+                .groupBy { it.configKey }
+            servers.map { server ->
+                val display = server.toDisplay()
+                val api = (30.0 / (1.0 + server.ping.coerceAtLeast(0) / 100.0)
+                    + 30.0 * server.speed.coerceAtLeast(0) / (server.speed.coerceAtLeast(0) + 50_000_000.0)
+                    + 20.0 * server.uptime.coerceAtLeast(0) / (server.uptime.coerceAtLeast(0) + QualityRanker.DAY.toDouble())
+                    + 20.0 * server.score.coerceAtLeast(0) / (server.score.coerceAtLeast(0) + 1_000_000.0))
+                val observations = history[ConfigIdentity.key(server)].orEmpty().map {
+                    QualityRanker.Observation(it.result, it.network, it.timeMs, it.elapsedMs)
+                }
+                val rating = QualityRanker.rate(observations, network, now, api)
+                display.copy(overallRankScore = rating.points, qualityScore = (rating.points / 100).toFloat(),
+                    verificationState = rating.state, successfulAttempts = rating.successes,
+                    failedAttempts = rating.failures, lastVerifiedAt = rating.lastMs)
+            }.sortedByDescending { it.overallRankScore }
+        }
+    suspend fun validate(servers: List<VpnServer>): List<VpnServer> = withContext(Dispatchers.IO) {
+        servers.distinctBy { ConfigIdentity.key(it) }.filter { ConfigIdentity.valid(it.openVpnConfigDataBase64) }
+    }
+    suspend fun cache(servers: List<VpnServer>) = withContext(Dispatchers.IO) {
+        val now = System.currentTimeMillis()
+        val rows = servers.map { s ->
+            QualityDb.ServerRow().apply {
+                key = ConfigIdentity.key(s); fetchedAt = now
+                metadata = JSONObject().apply {
+                    put("host", s.hostName); put("ip", s.ip); put("score", s.score)
+                    put("ping", s.ping); put("speed", s.speed); put("country", s.countryLong)
+                    put("code", s.countryShort); put("sessions", s.numVpnSessions); put("uptime", s.uptime)
+                    put("users", s.totalUsers); put("traffic", s.totalTraffic); put("log", s.logType)
+                    put("operator", s.operator); put("message", s.message)
+                }.toString()
+            }
+        }
+        val configs = servers.map { s -> QualityDb.ConfigRow().apply {
+            key = ConfigIdentity.key(s); data = s.openVpnConfigDataBase64
+        } }
+        if (rows.isNotEmpty()) store.replace(rows, configs)
+    }
+    suspend fun cached(): List<VpnServer> = withContext(Dispatchers.IO) {
+        val configs = store.configs().associateBy { it.key }
+        store.servers().mapNotNull { row ->
+            try {
+                val j = JSONObject(row.metadata)
+                val config = configs[row.key]?.data ?: return@mapNotNull null
+                VpnServer(j.getString("host"), j.getString("ip"), j.getLong("score"),
+                    j.getInt("ping"), j.getLong("speed"), j.getString("country"), j.getString("code"),
+                    j.getLong("sessions"), j.getLong("uptime"), j.getLong("users"), j.getLong("traffic"),
+                    j.getString("log"), j.getString("operator"), j.getString("message"), config)
+            } catch (_: Exception) { null }
+        }
+    }
+}
