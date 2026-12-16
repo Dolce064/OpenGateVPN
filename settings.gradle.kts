@@ -14,9 +14,9 @@ pluginManagement {
                 includeGroupByRegex("androidx.*")
             }
         }
-        maven { url = uri("https://repo1.maven.org/maven2/") }
-        mavenCentral()
         gradlePluginPortal()
+        mavenCentral()
+        maven { url = uri("https://repo1.maven.org/maven2/") }
     }
 }
 // CI provides Java 21; use the installed JDK without a toolchain download plugin.
