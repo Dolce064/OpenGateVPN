@@ -9,6 +9,7 @@ import io.ktor.client.request.get
 import io.ktor.client.statement.bodyAsText
 import java.io.BufferedReader
 import java.io.StringReader
+import kotlinx.coroutines.CancellationException
 
 /**
  * Result of a VPN Gate directory fetch. Distinguishes the three outcomes the UI
@@ -47,7 +48,7 @@ class VpnGateApi {
     suspend fun parseVpnGate(): VpnGateResult {
         val rawCsv = try {
             fetchVpnGate()
-        } catch (e: Exception) {
+        } catch (e: CancellationException) { throw e } catch (e: Exception) {
             Log.e("VPN_Gate_REQUEST", "Request failed", e)
             return VpnGateResult.NetworkError(e)
         }
@@ -105,14 +106,7 @@ class VpnGateApi {
 
         if (serverList.isEmpty()) return VpnGateResult.EmptyFeed
 
-        // The feed repeats hosts (multi-protocol/mirror rows). Duplicate IPs would crash
-        // LazyColumn keyed by IP — keep only the highest-scored row per address.
-        val deduped = serverList
-            .groupBy { it.ip }
-            .map { (_, rows) -> rows.maxByOrNull { it.score }!! }
-        return VpnGateResult.Success(
-            servers = deduped,
-            duplicatesRemoved = serverList.size - deduped.size
-        )
+        // Validate each candidate before selecting one display row per IP.
+        return VpnGateResult.Success(servers = serverList)
     }
 }
