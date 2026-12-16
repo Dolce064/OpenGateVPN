@@ -121,7 +121,8 @@ public class OpenVPNService extends VpnService implements StateListener, Callbac
     private TunConfig tunConfig = new TunConfig();
 
     private final Object mProcessLock = new Object();
-    private String lastChannel;
+    private volatile String lastChannel;
+    private long lastTrafficNotificationMs = -1L; // guarded by the VpnStatus event lock
     private Thread mProcessThread = null;
     private VpnProfile mProfile;
 
@@ -337,7 +338,12 @@ public class OpenVPNService extends VpnService implements StateListener, Callbac
         getSharedPreferences("smartgate_recovery", MODE_PRIVATE).edit().remove("in_flight").commit();
         mOpenVPNThread = null;
         if (!mStarting) {
-            stopForeground(!mNotificationAlwaysVisible);
+            synchronized (VpnStatus.class) {
+                mDisplayBytecount = false;
+                lastTrafficNotificationMs = -1L;
+                stopForeground(!mNotificationAlwaysVisible);
+                lastChannel = null;
+            }
 
             if (!mNotificationAlwaysVisible) {
                 stopSelf();
@@ -359,8 +365,12 @@ public class OpenVPNService extends VpnService implements StateListener, Callbac
 
     private void showNotification(final String msg, String tickerText, @NonNull String channel,
                                   long when, ConnectionStatus status, Intent intent) {
+        // Serialize notification state with the engine state/bytecount callbacks.
+        synchronized (VpnStatus.class) {
+        if (destroyed) return;
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            channel = createNotificationChannel(channel, channel + " Name");
+            if (!channel.equals(lastChannel))
+                channel = createNotificationChannel(channel, channel + " Name");
         } else {
             // If earlier version channel ID is not used
             // https://developer.android.com/reference/android/support/v4/app/NotificationCompat.Builder.html#NotificationCompat.Builder(android.content.Context)
@@ -426,13 +436,15 @@ public class OpenVPNService extends VpnService implements StateListener, Callbac
 
         int notificationId = channel.hashCode();
 
-        mNotificationManager.notify(notificationId, notification);
-
-        startForeground(notificationId, notification);
-
-        if (lastChannel != null && !channel.equals(lastChannel)) {
-            // Cancel old notification
-            mNotificationManager.cancel(lastChannel.hashCode());
+        String previousChannel = lastChannel;
+        if (!channel.equals(previousChannel)) {
+            // Enter foreground once, or change its notification ID on a state/channel transition.
+            startForeground(notificationId, notification);
+            lastChannel = channel;
+            if (previousChannel != null) mNotificationManager.cancel(previousChannel.hashCode());
+        } else {
+            // Same foreground notification: update content without re-promoting the service.
+            mNotificationManager.notify(notificationId, notification);
         }
 
         // Check if running on a TV
@@ -449,6 +461,7 @@ public class OpenVPNService extends VpnService implements StateListener, Callbac
                 mlastToast = Toast.makeText(getBaseContext(), toastText, Toast.LENGTH_SHORT);
                 mlastToast.show();
             });
+        }
     }
 
     private void lpNotificationExtras(Notification.Builder nbuilder, String category) {
@@ -669,7 +682,7 @@ public class OpenVPNService extends VpnService implements StateListener, Callbac
         // Always show notification here to avoid problem with startForeground timeout
         VpnStatus.logInfo(R.string.building_configration);
 
-        if (Build.VERSION.SDK_INT <= Build.VERSION_CODES.M  || (!foregroundNotificationVisible())) {
+        if (lastChannel == null) {
 
             VpnStatus.updateStateString("VPN_GENERATE_CONFIG", "", R.string.building_configration, ConnectionStatus.LEVEL_START);
             showNotification(VpnStatus.getLastCleanLogMessage(this),
@@ -1534,6 +1547,7 @@ public class OpenVPNService extends VpnService implements StateListener, Callbac
         {
             if (level == LEVEL_CONNECTED) {
                 mDisplayBytecount = true;
+                lastTrafficNotificationMs = android.os.SystemClock.elapsedRealtime();
                 mConnecttime = System.currentTimeMillis();
                 mWasConnected = true;
                 mIsUserDisconnect = false;
@@ -1566,7 +1580,14 @@ public class OpenVPNService extends VpnService implements StateListener, Callbac
     public void updateByteCount(long in, long out, long diffIn, long diffOut) {
         // TotalTraffic broadcast removed: no consumer in this app — the UI reads the
         // same counters through its own VpnStatus.ByteCountListener.
-        if (mDisplayBytecount && mDisplaySpeed) {
+        if (mDisplayBytecount && mDisplaySpeed && !destroyed && VpnStatus.isSmartGateConnected()) {
+            long now = android.os.SystemClock.elapsedRealtime();
+            // Fast rejection avoids formatting strings, allocating notifications and binder calls.
+            if (!NotificationUpdatePolicy.due(now, lastTrafficNotificationMs, true)) return;
+            android.os.PowerManager power = (android.os.PowerManager) getSystemService(POWER_SERVICE);
+            boolean interactive = power != null && power.isInteractive();
+            if (!NotificationUpdatePolicy.due(now, lastTrafficNotificationMs, interactive)) return;
+            lastTrafficNotificationMs = now;
             String netstat = String.format(getString(R.string.statusline_bytecount),
                     humanReadableByteCount(in, false, getResources()),
                     humanReadableByteCount(diffIn / OpenVPNManagement.mBytecountInterval, true, getResources()),
