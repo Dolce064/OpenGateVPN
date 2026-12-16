@@ -273,7 +273,7 @@ class QualityRepository(private val context: Context) {
                 val rating = QualityRanker.rate(observations, network, now, api)
                 display.copy(overallRankScore = rating.points, qualityScore = (rating.points / 100).toFloat(),
                     verificationState = rating.state, successfulAttempts = rating.successes,
-                    failedAttempts = rating.failures, lastVerifiedAt = rating.lastMs)
+                    failedAttempts = rating.failures, lastVerifiedAt = rating.lastMs, failedUntil = rating.failedUntil)
             }.sortedByDescending { it.overallRankScore }
         }
     suspend fun validate(servers: List<VpnServer>): List<VpnServer> = withContext(Dispatchers.IO) {
@@ -323,6 +323,6 @@ class QualityRepository(private val context: Context) {
                     j.getString("log"), j.getString("operator"), j.getString("message"), config)
             } catch (_: Exception) { null }
         }
-        CachedDirectory(validate(servers), rows.minOfOrNull { it.fetchedAt } ?: 0L)
+        CachedDirectory(servers, rows.minOfOrNull { it.fetchedAt } ?: 0L)
     }
 }
