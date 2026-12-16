@@ -629,6 +629,8 @@ public class OpenVPNService extends VpnService implements StateListener, Callbac
         }
 
         /* start the OpenVPN process itself in a background thread */
+        if (intent != null && intent.hasExtra(EXTRA_PROFILEUUID))
+            VpnStatus.markStageNow(intent.getStringExtra(EXTRA_PROFILEUUID), "SERVICE_RECEIVED");
         final long command = ++commandGeneration;
         mCommandHandler.post(() -> startOpenVPN(intent, startId, command));
 
@@ -729,6 +731,8 @@ public class OpenVPNService extends VpnService implements StateListener, Callbac
 
     private void startOpenVPN(Intent intent, int startId, long command) {
         if (destroyed || command != commandGeneration) return;
+        if (intent != null && intent.hasExtra(EXTRA_PROFILEUUID))
+            VpnStatus.markStageNow(intent.getStringExtra(EXTRA_PROFILEUUID), "COMMAND_STARTED");
         VpnProfile vp = fetchVPNProfile(intent);
         if (vp == null) {
             stopSelf(startId);
@@ -767,6 +771,7 @@ public class OpenVPNService extends VpnService implements StateListener, Callbac
         if (intent == null || !intent.hasExtra(EXTRA_PROFILEUUID))
             VpnStatus.beginSmartGateGeneration(java.util.UUID.randomUUID().toString());
         final String generation = VpnStatus.getSmartGateGeneration();
+        VpnStatus.markStageNow(generation, "PREVIOUS_ENGINE_STOPPED");
         mProfile = vp;
         ProfileManager.setConnectedVpnProfile(this, vp);
         VpnStatus.setConnectedVPNProfile(vp.getUUIDString());
@@ -828,6 +833,7 @@ public class OpenVPNService extends VpnService implements StateListener, Callbac
         if (!useOpenVPN3) {
             try {
                 mProfile.writeConfigFileOutput(this, ((OpenVPNThread) processThread).getOpenVPNStdin());
+                VpnStatus.markStageNow(generation, "CONFIG_WRITTEN");
             } catch (IOException | ExecutionException | InterruptedException e) {
                 VpnStatus.logException("Error generating config file", e);
                 if (stopCurrentEngine() && command == commandGeneration && !destroyed) endVpnService();
