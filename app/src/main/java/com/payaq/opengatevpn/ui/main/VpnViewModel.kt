@@ -476,7 +476,7 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
     private val trafficMeter = com.payaq.opengatevpn.data.quality.TrafficMeter()
     private var trafficEpoch = 0L
     private var liveTrafficListener: VpnStatus.LiveTrafficListener? = null
-    private var telemetryJob: Job? = null
+    private var visibleActivityCount = 0
     private val mainHandler = Handler(Looper.getMainLooper())
     private var connectionWatchdogJob: Job? = null
     private var retryJob: Job? = null
@@ -1463,12 +1463,23 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
      * sample sets a baseline; rates require two valid samples of the same generation.
      */
 
+    fun onUiStarted() {
+        visibleActivityCount++
+        if (visibleActivityCount == 1 && connectionState == ConnectionState.CONNECTED) startTelemetry()
+    }
+
+    fun onUiStopped() {
+        visibleActivityCount = (visibleActivityCount - 1).coerceAtLeast(0)
+        if (visibleActivityCount == 0) stopTelemetry()
+    }
+
     private fun startTelemetry() {
         stopTelemetry()
+        if (visibleActivityCount == 0) return
         val epoch = trafficEpoch
         val listener = VpnStatus.LiveTrafficListener { generation, received, sent, timestamp ->
             mainHandler.post {
-                if (epoch != trafficEpoch || connectionState != ConnectionState.CONNECTED ||
+                if (visibleActivityCount == 0 || epoch != trafficEpoch || connectionState != ConnectionState.CONNECTED ||
                     !VpnStatus.isSmartGateGeneration(generation)) return@post
                 val reading = trafficMeter.sample(received, sent, timestamp) ?: return@post
                 downloadSpeed = reading.downloadMbps?.let { String.format(java.util.Locale.ROOT, "%.1f Mbps", it) } ?: "— Mbps"
@@ -1485,7 +1496,6 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
         liveTrafficListener?.let { VpnStatus.removeLiveTrafficListener(it) }
         liveTrafficListener = null
         trafficMeter.reset()
-        telemetryJob?.cancel()
         uploadSpeed = "— Mbps"
         downloadSpeed = "— Mbps"
         totalSessionMb = 0f
