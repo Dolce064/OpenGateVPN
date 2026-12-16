@@ -35,7 +35,9 @@ object GateConfigPolicy {
                 }
                 continue
             }
+            if (line.startsWith("# OVPN_ACCESS_SERVER_")) return false
             if (line.isEmpty() || line.startsWith("#") || line.startsWith(";")) continue
+            if (raw.any { it.code > 126 }) return false
             if (line.startsWith("<")) {
                 val name = line.removePrefix("<").removeSuffix(">")
                 if (name !in blocks || line != "<$name>" || !seen.add(name)) return false
