@@ -33,6 +33,7 @@ class VpnManager(private val context: Context) {
             attemptTicket = AttemptTicket(base64ConfigString, android.os.SystemClock.elapsedRealtime(),
                 System.currentTimeMillis(), NetworkQuality.snapshot(context), configKey = configKey)
             require(ConfigIdentity.valid(base64ConfigString)) { "Invalid VPN configuration" }
+            val validatedAt = android.os.SystemClock.elapsedRealtime()
 
             val decodedBytes = Base64.decode(base64ConfigString, Base64.DEFAULT)
             var ovpnConfigText = String(decodedBytes, Charsets.UTF_8)
@@ -51,6 +52,7 @@ class VpnManager(private val context: Context) {
             val parser = ConfigParser()
             parser.parseConfig(StringReader(ovpnConfigText))
             val profile = parser.convertProfile()
+            val parsedAt = android.os.SystemClock.elapsedRealtime()
 
             profile.mUsername = "vpn"
             profile.mPassword = "vpn"
@@ -61,7 +63,13 @@ class VpnManager(private val context: Context) {
                 context.packageName !in profile.mAllowedAppsVpn else context.packageName in profile.mAllowedAppsVpn
             attemptTicket = attemptTicket?.copy(generation = profile.uuidString, selfRouted = selfRouted)
             setTemporaryProfile(context, profile)
+            val savedAt = android.os.SystemClock.elapsedRealtime()
             VpnStatus.beginSmartGateGeneration(profile.uuidString)
+            attemptTicket?.let { VpnStatus.markStage(profile.uuidString, "ATTEMPT_START", it.startedMs) }
+            VpnStatus.markStage(profile.uuidString, "VALIDATED", validatedAt)
+            VpnStatus.markStage(profile.uuidString, "PROFILE_PARSED", parsedAt)
+            VpnStatus.markStage(profile.uuidString, "PROFILE_SAVED", savedAt)
+            VpnStatus.markStageNow(profile.uuidString, "SERVICE_REQUEST")
             startOpenVpn(profile, context, "VPN Gate Connection", true)
             true
 
