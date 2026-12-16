@@ -218,16 +218,7 @@ object ConfigIdentity {
     fun valid(config: String): Boolean = try {
         if (config.length > 500_000) false else {
             val text = String(Base64.decode(config, Base64.DEFAULT), Charsets.UTF_8)
-            val forbidden = setOf("up", "down", "route-up", "route-pre-down", "ipchange", "plugin",
-                "script-security", "management", "management-client", "management-external-key",
-                "tls-verify", "auth-user-pass-verify", "client-connect", "client-disconnect",
-                "learn-address", "config", "cd", "chroot", "daemon", "log", "log-append",
-                "status", "writepid", "setenv", "setenv-safe")
-            val directives = text.lineSequence().map { it.trim() }
-                .filter { it.isNotEmpty() && !it.startsWith("#") && !it.startsWith(";") }
-                .map { it.substringBefore(' ').substringBefore('\t').lowercase().removePrefix("--") }
-                .toSet()
-            if (directives.any { it in forbidden } || "remote" !in directives || "<ca>" !in directives) false
+            if (!GateConfigPolicy.accepts(text)) false
             else {
                 val parser = ConfigParser()
                 parser.parseConfig(StringReader(text))
