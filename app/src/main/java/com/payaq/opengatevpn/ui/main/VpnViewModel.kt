@@ -34,6 +34,7 @@ import com.payaq.opengatevpn.data.quality.NetworkQuality
 import com.payaq.opengatevpn.data.quality.ConfigIdentity
 import com.payaq.opengatevpn.data.quality.AttemptTicket
 import com.payaq.opengatevpn.data.quality.Diagnostics
+import com.payaq.opengatevpn.data.quality.DirectoryPolicy
 import com.payaq.opengatevpn.data.quality.RetryPolicy
 import com.payaq.opengatevpn.data.quality.VerificationPolicy
 import kotlinx.coroutines.delay
@@ -94,6 +95,9 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
     private val tried = mutableSetOf<String>()
     private val cooldown = mutableMapOf<String, Long>()
     private val historyLock = Mutex()
+    private val rankLock = Mutex()
+    private var directoryFetchedAt = 0L
+    private var rankExpiryJob: Job? = null
 
     private fun startSequence() {
         tried.clear()
@@ -111,7 +115,7 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
         val rows = displayServers.mapNotNull { row ->
             val server = serverLookup[row.ip] ?: return@mapNotNull null
             RetryPolicy.Candidate(ConfigIdentity.key(server), server.countryShort, row.overallRankScore,
-                row.verificationState == "FAILED")
+                row.verificationState == "FAILED" && row.failedUntil > System.currentTimeMillis())
         }
         val cooling = fullServers.filter { cooldown.containsKey(cooldownKey(it, network)) }
             .map { ConfigIdentity.key(it) }.toSet()
@@ -159,7 +163,12 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
         launchPending = true
         attemptStartedMs = SystemClock.elapsedRealtime()
         beginAttempt()
-        if (!vpnManager.startVpn(config)) {
+        if (!DirectoryPolicy.usable(directoryFetchedAt, System.currentTimeMillis())) {
+            launchPending = false
+            failConnection("Server list expired", "Refresh the directory before connecting.", "No expired config launched.")
+            return false
+        }
+        if (!vpnManager.startVpn(config, selectedServer?.let(ConfigIdentity::key))) {
             launchPending = false
             onLaunchFailed()
             return false
@@ -170,28 +179,44 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
     var showFailedServers by mutableStateOf(false)
 
     private fun recordResult(ticket: AttemptTicket, result: String, reason: String, elapsed: Long) {
-        val server = (listOfNotNull(selectedServer) + fullServers).firstOrNull {
-            it.openVpnConfigDataBase64 == ticket.config
-        } ?: return
-        val key = ConfigIdentity.key(server)
+        val key = ticket.configKey ?: (listOfNotNull(selectedServer) + fullServers)
+            .firstOrNull { it.openVpnConfigDataBase64 == ticket.config }?.let(ConfigIdentity::key) ?: return
+        val occurredAt = System.currentTimeMillis()
         viewModelScope.launch {
             try {
                 historyLock.withLock {
-                    quality.record(key, ticket, result, reason, elapsed)
-                    val snapshot = fullServers
-                    val network = NetworkQuality.snapshot(appContext).type
-                    val ranked = quality.rank(snapshot, if (network == "UNKNOWN") ticket.network.type else network)
-                    if (snapshot === fullServers) {
-                        displayServers = ranked
-                        if (isAutoSelectedBest && connectionState in listOf(ConnectionState.IDLE, ConnectionState.DISCONNECTED)) {
-                            val best = topCandidate()
-                            selectedServer = best
-                            bestServerConfig = best?.openVpnConfigDataBase64
-                        }
-                    }
+                    quality.record(key, ticket, result, reason, elapsed, occurredAt)
                 }
+                rerankCurrent()
             } catch (e: CancellationException) { throw e }
             catch (e: Exception) { addLog("QUALITY", "History unavailable: " + e.javaClass.simpleName) }
+        }
+    }
+
+    private fun scheduleRankExpiry() {
+        rankExpiryJob?.cancel()
+        val now = System.currentTimeMillis()
+        val next = displayServers.filter { it.verificationState == "FAILED" && it.failedUntil > now }
+            .minOfOrNull { it.failedUntil } ?: return
+        rankExpiryJob = viewModelScope.launch {
+            delay((next - now).coerceAtLeast(1L) + 50L)
+            rankExpiryJob = null
+            rerankCurrent()
+        }
+    }
+
+    private suspend fun rerankCurrent() = rankLock.withLock {
+        val snapshot = fullServers
+        if (snapshot.isEmpty()) return@withLock
+        val network = NetworkQuality.snapshot(appContext)
+        val ranked = rankedServers(snapshot, network.type)
+        if (snapshot !== fullServers || network != NetworkQuality.snapshot(appContext)) return@withLock
+        displayServers = ranked
+        scheduleRankExpiry()
+        if (isAutoSelectedBest && connectionState in listOf(ConnectionState.IDLE, ConnectionState.DISCONNECTED)) {
+            val best = topCandidate()
+            selectedServer = best
+            bestServerConfig = best?.openVpnConfigDataBase64
         }
     }
 
@@ -257,8 +282,8 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    private suspend fun rankedServers(servers: List<VpnServer>): List<VpnServerDisplay> = try {
-        quality.rank(servers, NetworkQuality.snapshot(appContext).type)
+    private suspend fun rankedServers(servers: List<VpnServer>, network: String): List<VpnServerDisplay> = try {
+        quality.rank(servers, network)
     } catch (e: CancellationException) { throw e }
     catch (e: Exception) {
         addLog("QUALITY", "Ranking unavailable: " + e.javaClass.simpleName)
@@ -266,7 +291,12 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private fun topCandidate(): VpnServer? =
-        displayServers.firstOrNull { it.verificationState != "FAILED" }?.let { serverLookup[it.ip] }
+        displayServers.firstOrNull { row ->
+            val server = serverLookup[row.ip]
+            val network = NetworkQuality.snapshot(appContext).type
+            server != null && (row.verificationState != "FAILED" || row.failedUntil <= System.currentTimeMillis()) &&
+                (cooldown[cooldownKey(server, network)] ?: 0L) <= SystemClock.elapsedRealtime()
+        }?.let { serverLookup[it.ip] }
 
     // ── UI State ────────────────────────────────────────────────────────────────
     var vpnStatus by mutableStateOf("Searching best servers...")
@@ -368,7 +398,7 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
         }
         when (activeSort) {
             SortCriteria.SCORE -> list.sortedByDescending { it.score }
-            SortCriteria.PING -> list.sortedBy { it.ping }
+            SortCriteria.PING -> list.sortedBy { if (it.ping > 0) it.ping else Int.MAX_VALUE }
             SortCriteria.SPEED -> list.sortedByDescending { it.speed }
             SortCriteria.SESSIONS -> list.sortedByDescending { it.numVpnSessions }
             SortCriteria.OVERALL -> list.sortedByDescending { it.overallRankScore }
@@ -482,18 +512,7 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
                 addLog("NETWORK", "${previous.type} → ${current.type}; validated=${current.validated}")
                 if (verificationNetwork?.let { it != current } == true)
                     finishVerification("Underlying network changed")
-                val snapshot = fullServers
-                if (snapshot.isNotEmpty()) {
-                    val ranked = rankedServers(snapshot)
-                    if (snapshot === fullServers) {
-                        displayServers = ranked
-                        if (isAutoSelectedBest && connectionState in listOf(ConnectionState.IDLE, ConnectionState.DISCONNECTED)) {
-                            val best = topCandidate()
-                            selectedServer = best
-                            bestServerConfig = best?.openVpnConfigDataBase64
-                        }
-                    }
-                }
+                rerankCurrent()
             }
         }
     }
@@ -521,6 +540,9 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
             networkRegistered = true
         } catch (_: Exception) { }
         VpnStatus.addStateListener(vpnStateListener)
+        viewModelScope.launch {
+            try { quality.prune() } catch (e: CancellationException) { throw e } catch (_: Exception) { }
+        }
         loadServers()
     }
 
@@ -531,6 +553,7 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
             try { networkManager.unregisterNetworkCallback(networkCallback) } catch (_: Exception) { }
         }
         networkRefreshJob?.cancel()
+        rankExpiryJob?.cancel()
         super.onCleared()
     }
 
@@ -924,10 +947,11 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
                 if (isColdStart && !isTunnelActive) {
                     val cached = try { quality.cached() }
                     catch (e: CancellationException) { throw e }
-                    catch (_: Exception) { emptyList() }
-                    if (cached.isNotEmpty() && gen == loadGeneration) {
-                        applyFetchedServers(VpnGateResult.Success(cached), 0, false)
-                        addLog("CACHE", "Showing saved directory while refreshing")
+                    catch (_: Exception) { null }
+                    if (cached != null && cached.servers.isNotEmpty() && gen == loadGeneration) {
+                        applyFetchedServers(VpnGateResult.Success(cached.servers), 0, false, cached.fetchedAt, gen)
+                        addLog("CACHE", if (DirectoryPolicy.stale(cached.fetchedAt, System.currentTimeMillis()))
+                            "Showing stale saved directory while refreshing" else "Showing saved directory while refreshing")
                     }
                 }
                 val result = repository.getServers()
@@ -941,13 +965,17 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
                         val valid = quality.validate(result.servers)
                         if (gen != loadGeneration) return@launch
                         if (valid.isNotEmpty()) {
-                            try { quality.cache(valid) }
+                            val fetchedAt = try { quality.cache(valid) }
                             catch (e: CancellationException) { throw e }
-                            catch (e: Exception) { addLog("CACHE", "Save failed: " + e.javaClass.simpleName) }
+                            catch (e: Exception) {
+                                addLog("CACHE", "Save failed: " + e.javaClass.simpleName)
+                                System.currentTimeMillis()
+                            }
+                            if (gen != loadGeneration) return@launch
                             val tunnelNow = connectionState in listOf(ConnectionState.CONNECTED,
                                 ConnectionState.CONNECTING, ConnectionState.RECONNECTING, ConnectionState.PAUSED)
-                            applyFetchedServers(VpnGateResult.Success(valid, result.duplicatesRemoved),
-                                fetchDurationMs, tunnelNow)
+                            applyFetchedServers(VpnGateResult.Success(valid, result.servers.size - valid.size),
+                                fetchDurationMs, tunnelNow, fetchedAt, gen)
                         } else {
                             lastLoadError = "No valid configurations in refreshed directory"
                             if (displayServers.isEmpty() && connectionState == ConnectionState.SEARCHING_NODES)
@@ -992,13 +1020,23 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
     private suspend fun applyFetchedServers(
         result: VpnGateResult.Success,
         fetchDurationMs: Long,
-        isTunnelActive: Boolean
-    ) {
+        isTunnelActive: Boolean,
+        fetchedAt: Long,
+        generation: Int
+    ) = rankLock.withLock {
+        if (generation != loadGeneration) return@withLock
+        val fetched = result.servers.distinctBy { it.ip }
+        val network = NetworkQuality.snapshot(appContext)
+        val ranked = rankedServers(fetched, network.type)
+        if (generation != loadGeneration) return@withLock
         lastLoadError = null
-        val fetched = result.servers
-        fullServers = fetched.distinctBy { it.ip } // defensive: LazyColumn keys are IPs
-        serverLookup = fullServers.associateBy { it.ip }
-        displayServers = rankedServers(fullServers)
+        directoryFetchedAt = fetchedAt
+        fullServers = fetched
+        serverLookup = fetched.associateBy { it.ip }
+        displayServers = if (network == NetworkQuality.snapshot(appContext)) ranked else
+            fetched.map { it.toDisplay() }.sortedByDescending { it.overallRankScore }
+        scheduleRankExpiry()
+        if (network != NetworkQuality.snapshot(appContext)) viewModelScope.launch { rerankCurrent() }
 
         val currentActiveIp = selectedServer?.ip
         val currentInFetched = currentActiveIp?.let { serverLookup[it] }
@@ -1277,7 +1315,11 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
             onPermissionDenied()
             return
         }
-        if (!vpnManager.resumeVpn(bestServerConfig)) {
+        if (!DirectoryPolicy.usable(directoryFetchedAt, System.currentTimeMillis())) {
+            failConnection("Server list expired", "Refresh the directory before resuming.", "Expired cached profile not resumed.")
+            return
+        }
+        if (!vpnManager.resumeVpn(bestServerConfig, selectedServer?.let(ConfigIdentity::key))) {
             // No stored session survived (e.g., process death) — fail honestly now
             // instead of showing RECONNECTING until the watchdog fires.
             failConnection(
