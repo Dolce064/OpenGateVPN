@@ -224,8 +224,10 @@ public class VpnStatus {
     // their originating UUID; stale producers cannot publish to the shared state bus.
     private static final ConnectionGeneration smartGateGeneration = new ConnectionGeneration();
     private static String lastEventGeneration;
+    private static final java.util.LinkedHashMap<String, Long> stageTimes = new java.util.LinkedHashMap<>();
     public static synchronized void beginSmartGateGeneration(String id) {
         smartGateGeneration.begin(id);
+        stageTimes.clear();
         // Clear previous state without replaying it as a new attempt.
         mLastLevel = ConnectionStatus.LEVEL_NOTCONNECTED;
         mLaststate = "NOPROCESS";
@@ -233,6 +235,18 @@ public class VpnStatus {
         mLastStateresid = R.string.state_noprocess;
         mLastIntent = null;
         lastEventGeneration = null;
+    }
+    // Store only predefined caller-supplied stage names and monotonic timestamps.
+    public static synchronized void markStage(String id, String stage, long elapsedMs) {
+        if (isSmartGateGeneration(id) && stageTimes.size() < 32)
+            stageTimes.putIfAbsent(stage, elapsedMs);
+    }
+    public static synchronized void markStageNow(String id, String stage) {
+        markStage(id, stage, android.os.SystemClock.elapsedRealtime());
+    }
+    public static synchronized java.util.Map<String, Long> getStageTimes(String id) {
+        return isSmartGateGeneration(id) ? new java.util.LinkedHashMap<>(stageTimes)
+            : java.util.Collections.emptyMap();
     }
     public static synchronized String getSmartGateGeneration() {
         return smartGateGeneration.current();
@@ -250,7 +264,14 @@ public class VpnStatus {
         smartGateGeneration.invalidate();
     }
     static synchronized void updateStateForGeneration(String id, String state, String message) {
-        if (isSmartGateGeneration(id)) updateStateString(state, message);
+        if (isSmartGateGeneration(id)) {
+            switch (state) {
+                case "TCP_CONNECT": case "WAIT": case "AUTH": case "GET_CONFIG":
+                case "ASSIGN_IP": case "CONNECTED": markStageNow(id, state); break;
+                default: break;
+            }
+            updateStateString(state, message);
+        }
     }
     static synchronized void updateStateForGeneration(String id, String state, String message,
                                                        int resid, ConnectionStatus level) {
