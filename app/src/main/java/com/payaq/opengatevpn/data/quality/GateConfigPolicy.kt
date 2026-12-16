@@ -28,7 +28,9 @@ object GateConfigPolicy {
                     block = null
                 } else {
                     // Inline PEM/static key payload only, not nested config or file paths.
-                    if (line.startsWith("<") || line.length > 4096) return false
+                    if (line.length > 4096 || (line.isNotEmpty() && !line.startsWith("#") &&
+                        !line.matches(Regex("[A-Za-z0-9+/=]+")) &&
+                        !line.matches(Regex("-----(BEGIN|END) (CERTIFICATE|PRIVATE KEY|RSA PRIVATE KEY|EC PRIVATE KEY|ENCRYPTED PRIVATE KEY|OpenVPN Static key V1)-----")))) return false
                     if (line.isNotEmpty()) blockLines++
                 }
                 continue
