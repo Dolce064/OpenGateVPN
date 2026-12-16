@@ -7,12 +7,15 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
 /** Local, bounded diagnostics. Never upload automatically or collect raw system logs. */
 object Diagnostics {
     const val LIMIT = 400
-    private val writer = Executors.newSingleThreadExecutor()
+    private val writer = Executors.newSingleThreadScheduledExecutor()
+    private val pending = LatestSnapshot<List<LogEntry>>()
+    private const val SAVE_INTERVAL_MS = 350L
     private val installed = AtomicBoolean(false)
     private fun history(context: Context) = AtomicFile(File(context.noBackupFilesDir, "diagnostics.json"))
     private fun crash(context: Context) = AtomicFile(File(context.noBackupFilesDir, "last-crash.txt"))
@@ -36,19 +39,30 @@ object Diagnostics {
     } catch (_: Exception) { emptyList() }
 
     fun save(context: Context, logs: List<LogEntry>) {
-        val snapshot = logs.takeLast(LIMIT)
         val app = context.applicationContext
-        writer.execute {
-            try {
-                val array = JSONArray()
-                snapshot.forEach {
-                    array.put(JSONObject().put("time", it.timestamp).put("event", it.event)
-                        .put("detail", it.detail.take(1000)).put("id", it.id))
-                }
-                write(history(app), array.toString().toByteArray(Charsets.UTF_8))
-            } catch (_: Exception) { }
-        }
+        if (pending.offer(logs.takeLast(LIMIT))) scheduleWrite(app)
     }
+
+    private fun scheduleWrite(app: Context) {
+        writer.schedule({
+            try {
+                val snapshot = pending.take()
+                if (snapshot != null) {
+                    val array = JSONArray()
+                    snapshot.forEach {
+                        array.put(JSONObject().put("time", it.timestamp).put("event", it.event)
+                            .put("detail", it.detail.take(1000)).put("id", it.id))
+                    }
+                    write(history(app), array.toString().toByteArray(Charsets.UTF_8))
+                }
+            } catch (_: Exception) {
+                // Diagnostics must not terminate the VPN controller.
+            } finally {
+                if (pending.finish()) scheduleWrite(app)
+            }
+        }, SAVE_INTERVAL_MS, TimeUnit.MILLISECONDS)
+    }
+
     fun lastCrash(context: Context): String? = try {
         String(crash(context).readFully(), Charsets.UTF_8).take(12000)
     } catch (_: Exception) { null }
