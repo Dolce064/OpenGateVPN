@@ -96,8 +96,8 @@ public class OpenVPNService extends VpnService implements StateListener, Callbac
     public static final String VPNSERVICE_TUN = "vpnservice-tun";
     public static final String EXTRA_CHALLENGE_TXT = "de.blinkt.openvpn.core.CR_TEXT_CHALLENGE";
     public static final String EXTRA_CHALLENGE_OPENURL = "de.blinkt.openvpn.core.OPENURL_CHALLENGE";
-    private static final String PAUSE_VPN = "de.blinkt.openvpn.PAUSE_VPN";
-    private static final String RESUME_VPN = "de.blinkt.openvpn.RESUME_VPN";
+    public static final String PAUSE_VPN = "de.blinkt.openvpn.PAUSE_VPN";
+    public static final String RESUME_VPN = "de.blinkt.openvpn.RESUME_VPN";
     public static boolean mDisplaySpeed = true;
     private static final int PRIORITY_MIN = -2;
     private static final int PRIORITY_DEFAULT = 0;
@@ -484,13 +484,22 @@ public class OpenVPNService extends VpnService implements StateListener, Callbac
     private void addVpnActionsToNotification(Notification.Builder nbuilder) {
         Intent disconnectVPN = new Intent(this, OpenVPNService.class);
         disconnectVPN.setAction(USER_DISCONNECT_VPN);
+        String disconnectGeneration = VpnStatus.getSmartGateGeneration();
+        if (disconnectGeneration != null) {
+            disconnectVPN.putExtra(EXTRA_PROFILEUUID, disconnectGeneration);
+            disconnectVPN.setData(android.net.Uri.parse("smartgate://session/" + disconnectGeneration));
+        }
         // Important always keep getService if don't want to missing disconnect feature from notification
         PendingIntent disconnectPendingIntent = PendingIntent.getService(this, 0, disconnectVPN, PendingIntent.FLAG_IMMUTABLE);
 
         nbuilder.addAction(R.drawable.ic_menu_close_clear_cancel,
                 getString(R.string.cancel_connection), disconnectPendingIntent);
 
+        String generation = VpnStatus.getSmartGateGeneration();
+        if (generation == null || mDeviceStateReceiver == null) return;
         Intent pauseVPN = new Intent(this, OpenVPNService.class);
+        pauseVPN.putExtra(EXTRA_PROFILEUUID, generation);
+        pauseVPN.setData(android.net.Uri.parse("smartgate://session/" + generation));
         if (mDeviceStateReceiver == null || !mDeviceStateReceiver.isUserPaused()) {
             pauseVPN.setAction(PAUSE_VPN);
             PendingIntent pauseVPNPending = PendingIntent.getService(this, 0, pauseVPN, PendingIntent.FLAG_IMMUTABLE);
@@ -573,6 +582,19 @@ public class OpenVPNService extends VpnService implements StateListener, Callbac
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
+        // Directory profiles are ephemeral. A killed process cannot safely reconstruct
+        // the original request, routing selection, or freshness from the old profile.
+        // Never silently revive an old session via sticky/always-on/keepalive delivery.
+        if (intent == null || (intent.getAction() != null &&
+                (START_SERVICE_STICKY.equals(intent.getAction()) || "android.net.VpnService".equals(intent.getAction())))) {
+            if (VpnStatus.getSmartGateGeneration() == null) {
+                ProfileManager.setConntectedVpnProfileDisconnected(this);
+                keepVPNAlive.unscheduleKeepVPNAliveJobService(this);
+                VpnStatus.updateStateString("RECOVERY_REQUIRED", "", R.string.state_noprocess, ConnectionStatus.LEVEL_NOTCONNECTED);
+                stopSelf(startId);
+            }
+            return START_NOT_STICKY;
+        }
         mIsUserDisconnect = false;
         if (intent != null && intent.getBooleanExtra(ALWAYS_SHOW_NOTIFICATION, false))
             mNotificationAlwaysVisible = true;
@@ -585,6 +607,7 @@ public class OpenVPNService extends VpnService implements StateListener, Callbac
         if (intent != null && (DISCONNECT_VPN.equals(intent.getAction()) || USER_DISCONNECT_VPN.equals(intent.getAction()))) {
             final boolean userStop = USER_DISCONNECT_VPN.equals(intent.getAction());
             if (userStop) {
+                if (!VpnStatus.isSmartGateGeneration(intent.getStringExtra(EXTRA_PROFILEUUID))) return START_NOT_STICKY;
                 VpnStatus.invalidateSmartGateGeneration();
                 VpnStatus.updateStateString("USER_STOP", "", R.string.state_noprocess, ConnectionStatus.LEVEL_NOTCONNECTED);
             }
@@ -598,23 +621,32 @@ public class OpenVPNService extends VpnService implements StateListener, Callbac
             return START_NOT_STICKY;
         }
 
-        if (intent != null && PAUSE_VPN.equals(intent.getAction())) {
-            if (mDeviceStateReceiver != null)
-                mDeviceStateReceiver.userPause(true);
-            return START_NOT_STICKY;
-        }
-
-        if (intent != null && RESUME_VPN.equals(intent.getAction())) {
-            if (mDeviceStateReceiver != null)
-                mDeviceStateReceiver.userPause(false);
+        if (PAUSE_VPN.equals(intent.getAction()) || RESUME_VPN.equals(intent.getAction())) {
+            final String generation = intent.getStringExtra(EXTRA_PROFILEUUID);
+            final DeviceStateReceiver receiver = mDeviceStateReceiver;
+            if (receiver == null || !VpnStatus.isSmartGateGeneration(generation)) return START_NOT_STICKY;
+            if (PAUSE_VPN.equals(intent.getAction())) {
+                if (VpnStatus.isSmartGateConnected() && !receiver.isUserPaused()) {
+                    receiver.userPause(true);
+                    VpnStatus.updateStateForGeneration(generation, "USERPAUSE", "", R.string.state_userpause,
+                            ConnectionStatus.LEVEL_VPNPAUSED);
+                }
+            } else if (receiver.isUserPaused()) {
+                VpnStatus.updateStateForGeneration(generation, "USER_RESUME", "", R.string.building_configration,
+                        ConnectionStatus.LEVEL_START);
+                receiver.userPause(false);
+            }
             return START_NOT_STICKY;
         }
 
 
         if (intent != null && START_SERVICE.equals(intent.getAction()))
             return START_NOT_STICKY;
-        if (intent != null && START_SERVICE_STICKY.equals(intent.getAction())) {
-            return START_REDELIVER_INTENT;
+        if (intent != null && START_SERVICE_STICKY.equals(intent.getAction())) return START_NOT_STICKY;
+
+        if (!VpnStatus.isSmartGateGeneration(intent.getStringExtra(EXTRA_PROFILEUUID))) {
+            if (VpnStatus.getSmartGateGeneration() == null) stopSelf(startId);
+            return START_NOT_STICKY;
         }
 
 
@@ -634,7 +666,7 @@ public class OpenVPNService extends VpnService implements StateListener, Callbac
         final long command = ++commandGeneration;
         mCommandHandler.post(() -> startOpenVPN(intent, startId, command));
 
-        return START_STICKY;
+        return START_NOT_STICKY;
     }
 
     @TargetApi(Build.VERSION_CODES.M)
@@ -775,7 +807,7 @@ public class OpenVPNService extends VpnService implements StateListener, Callbac
         mProfile = vp;
         ProfileManager.setConnectedVpnProfile(this, vp);
         VpnStatus.setConnectedVPNProfile(vp.getUUIDString());
-        keepVPNAlive.scheduleKeepVPNAliveJobService(this, vp);
+        keepVPNAlive.unscheduleKeepVPNAliveJobService(this);
 
         String nativeLibraryDirectory = getApplicationInfo().nativeLibraryDir;
         String tmpDir;
