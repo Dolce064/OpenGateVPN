@@ -138,7 +138,9 @@ public class OpenVPNThread implements Runnable {
 
         pb.redirectErrorStream(true);
         try {
+            VpnStatus.markStageNow(generation, "NATIVE_START_REQUEST");
             mProcess = pb.start();
+            VpnStatus.markStageNow(generation, "NATIVE_STARTED");
             // Close the output, since we don't need it
 
             InputStream in = mProcess.getInputStream();
