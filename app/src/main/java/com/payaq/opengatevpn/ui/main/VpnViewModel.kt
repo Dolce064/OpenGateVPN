@@ -774,6 +774,10 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
             failConnection("Resume expired", "Refresh the directory and connect again.", "Expired engine profile was not resumed.")
             return
         }
+        if (state == "SERVICE_DESTROYED") {
+            stopRequested("VPN service ended; reconnect manually", false)
+            return
+        }
         if (state == "RECOVERY_REQUIRED") {
             stopRequested("Previous process ended; reconnect with a fresh directory", false)
             return
@@ -834,8 +838,11 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
         if (state == "ENGINE_STOP_TIMEOUT") {
-            if (launchPending || connectionState == ConnectionState.CONNECTED)
-                failConnection("VPN engine stop timeout", "Previous VPN process did not stop in time.", "Local engine timeout; retry cancelled.")
+            stopRequested("Engine termination not confirmed", false)
+            lastErrorHeadline = "VPN engine stop timeout"
+            lastErrorDetail = "Previous VPN process termination was not confirmed. Check Android VPN status before reconnecting."
+            transitionTo(ConnectionState.ERROR, "local engine stop timeout")
+            addLog("ERROR", "Engine termination not confirmed; retry cancelled.")
             return
         }
         val event = classifyEvent(state, level)
