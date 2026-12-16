@@ -632,6 +632,16 @@ public class OpenVPNService extends VpnService implements StateListener, Callbac
                             ConnectionStatus.LEVEL_VPNPAUSED);
                 }
             } else if (receiver.isUserPaused()) {
+                if (!VpnStatus.canResumeDirectoryProfile(generation, System.currentTimeMillis())) {
+                    VpnStatus.updateStateForGeneration(generation, "RESUME_EXPIRED", "", R.string.state_noprocess,
+                            ConnectionStatus.LEVEL_NOTCONNECTED);
+                    final long command = ++commandGeneration;
+                    mCommandHandler.post(() -> {
+                        if (!destroyed && command == commandGeneration && stopCurrentEngine()
+                                && command == commandGeneration && !destroyed) endVpnService();
+                    });
+                    return START_NOT_STICKY;
+                }
                 VpnStatus.updateStateForGeneration(generation, "USER_RESUME", "", R.string.building_configration,
                         ConnectionStatus.LEVEL_START);
                 receiver.userPause(false);
