@@ -35,6 +35,16 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onStart() {
+        super.onStart()
+        viewModel.onUiStarted()
+    }
+
+    override fun onStop() {
+        viewModel.onUiStopped()
+        super.onStop()
+    }
+
     private fun handleVpnPermissionResult(result: ActivityResult) {
         val config = viewModel.pendingConfig
         viewModel.pendingConfig = null
