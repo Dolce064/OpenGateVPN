@@ -220,6 +220,16 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    private fun logAttemptStages(ticket: AttemptTicket) {
+        val generation = ticket.generation ?: return
+        val stages = VpnStatus.getStageTimes(generation)
+        if (stages.isEmpty()) return
+        val phases = stages.entries.sortedBy { it.value }.joinToString(" · ") {
+            "${it.key}=+${(it.value - ticket.startedMs).coerceAtLeast(0L)}ms"
+        }
+        addLog("PHASES", phases)
+    }
+
     private fun finishFailed(reason: String, attributable: Boolean) {
         val ticket = vpnManager.takeAttempt() ?: return
         val result = if (attributable && NetworkQuality.stillUsable(appContext, ticket.network))
@@ -231,6 +241,7 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
                 cooldown[cooldownKey(server, ticket.network.type)] = SystemClock.elapsedRealtime() + RetryPolicy.COOLDOWN_MS
             }
         }
+        logAttemptStages(ticket)
         addLog("TIMING", "Attempt ended after ${elapsed}ms: $reason ($result)")
         recordResult(ticket, result, reason, elapsed)
     }
@@ -240,7 +251,8 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
         sessionTicket = ticket
         sessionStartedMs = SystemClock.elapsedRealtime()
         val elapsed = ticket.elapsed()
-        addLog("TIMING", "Tunnel established in ${elapsed}ms (checking internet)")
+        logAttemptStages(ticket)
+        addLog("TIMING", "Tunnel established in ${elapsed}ms · sequence=${(sessionStartedMs - sequenceStartedMs).coerceAtLeast(0L)}ms (checking internet)")
         recordResult(ticket, "TUNNEL_ONLY", "Handshake complete", elapsed)
         if (!ticket.selfRouted) {
             statusLabel = "VPN CONNECTED · INTERNET UNVERIFIED"
@@ -272,7 +284,7 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
             verifiedNetwork = if (success) currentNetwork else null
             statusLabel = if (success) "VPN INTERNET VERIFIED" else "VPN CONNECTED · INTERNET UNVERIFIED"
             val outcome = if (success) "SUCCESS" else "UNKNOWN"
-            addLog("VERIFY", "$reason · ${total}ms · $outcome · $timing")
+            addLog("VERIFY", "$reason · ${total}ms · $outcome · $timing · sequence=${(SystemClock.elapsedRealtime() - sequenceStartedMs).coerceAtLeast(0L)}ms")
             // Internet reachability and network-specific learning are distinct. Do not
             // attribute a successful probe to a different or unknown starting network.
             val attributable = ticket.network.validated && ticket.network == currentNetwork
@@ -559,7 +571,7 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
 
     // ── Logging ─────────────────────────────────────────────────────────────────
 
-    /** Add a timestamped log entry, capped at 200 with newest at the bottom. */
+    /** Add a timestamped log entry, capped at Diagnostics.LIMIT. */
     fun addLog(event: String, detail: String) {
         connectionLogs = (connectionLogs + LogEntry(event = event, detail = detail.take(1000))).takeLast(Diagnostics.LIMIT)
         Diagnostics.save(appContext, connectionLogs)
@@ -1373,9 +1385,8 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
     // ── Telemetry (real tunnel counters — never simulated) ──────────────────────
 
     /**
-     * Receives actual per-second byte counts from the library. Registered while
-     * connected; before the first report the UI shows "—" rather than fabricated
-     * values. Callbacks arrive on a library thread, so hop to the main thread.
+     * Receives live timestamped cumulative counters from the library. The first
+     * sample sets a baseline; rates require two valid samples of the same generation.
      */
     private val trafficMeter = com.payaq.opengatevpn.data.quality.TrafficMeter()
     private var trafficEpoch = 0L
