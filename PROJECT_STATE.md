@@ -60,3 +60,12 @@
 - Attempt/sequence deadline includes local startup; late connection success rejected. Timeout and unexplained teardown are UNKNOWN rather than attributed server failure; explicit auth failure remains conditional on consistent validated network. Local engine stop timeout cancels retry.
 - Added three pure unit tests for deadline and generation/network rejection. Device DNS cancellation, rapid transitions, actual routing and service stop behavior still need integration testing. 30 s is connection attempt budget, not a guaranteed end-to-end limit including permission, verification and engine shutdown.
 - Remaining: final configuration policy, service ownership and process-death recovery, data consistency/expiry, performance diagnostics and physical-device/release verification.
+
+## v0.5-alpha.4 (internal)
+- Alpha.3 CI succeeded (run 49674996036).
+- Room v2 migration retains records, adds attempt identity and startedAt; timeMs now records the event occurrence before asynchronous storage. Historical v1 occurrence times are only approximations (original start time). Export schema enabled; SQL migration preservation test added. Full Room on-device migration test still pending.
+- Cache uses an atomic joined read. Entries older than 6 hours are logged as stale and refreshed; 24-hour-old or future-dated cache is not restored for new connections. Existing sessions are not interrupted. New launches/resumes require a nonexpired directory.
+- Validate configurations before selecting one per IP. Independent same-IP profile UI is still not implemented. Cancellation is propagated.
+- Correct even-sized median, long abnormal drop accounting, newer handshake state, cross-network verification state and repeated-failure penalty; unknown ping sorts last. Failure expiry schedules reranking. Core weighting and half-life settings retained pending measurement.
+- Rank publication serialized with directory generation/network checks; attempt identity saved before a directory refresh can remove a server. Startup prunes old history. History deletion DAO exists but no user-facing deletion UI yet.
+- Six new unit tests and a SQLite migration SQL check added. Source/CI checks do not establish real-device behavior. Remaining: alpha.5 diagnostics and measurement, final configuration policy, full service ownership and recovery, notification pause/resume, integration tests and release verification.
