@@ -126,6 +126,7 @@ public class OpenVPNService extends VpnService implements StateListener, Callbac
     private VpnProfile mProfile;
 
     private DeviceStateReceiver mDeviceStateReceiver;
+    private String receiverGeneration;
     private boolean mDisplayBytecount = false;
     private volatile boolean mStarting = false;
     private volatile long commandGeneration = 0;
@@ -497,7 +498,7 @@ public class OpenVPNService extends VpnService implements StateListener, Callbac
                 getString(R.string.cancel_connection), disconnectPendingIntent);
 
         String generation = VpnStatus.getSmartGateGeneration();
-        if (generation == null || mDeviceStateReceiver == null) return;
+        if (generation == null || mDeviceStateReceiver == null || !generation.equals(receiverGeneration)) return;
         Intent pauseVPN = new Intent(this, OpenVPNService.class);
         pauseVPN.putExtra(EXTRA_PROFILEUUID, generation);
         pauseVPN.setData(android.net.Uri.parse("smartgate://session/" + generation));
@@ -628,7 +629,7 @@ public class OpenVPNService extends VpnService implements StateListener, Callbac
         if (PAUSE_VPN.equals(intent.getAction()) || RESUME_VPN.equals(intent.getAction())) {
             final String generation = intent.getStringExtra(EXTRA_PROFILEUUID);
             final DeviceStateReceiver receiver = mDeviceStateReceiver;
-            if (receiver == null || !VpnStatus.isSmartGateGeneration(generation)) return START_NOT_STICKY;
+            if (receiver == null || !VpnStatus.isSmartGateGeneration(generation) || !generation.equals(receiverGeneration)) return START_NOT_STICKY;
             if (PAUSE_VPN.equals(intent.getAction())) {
                 if (VpnStatus.isSmartGateConnected() && !receiver.isUserPaused()) {
                     receiver.userPause(true);
@@ -898,6 +899,7 @@ public class OpenVPNService extends VpnService implements StateListener, Callbac
 
             registerDeviceStateReceiver(newDeviceStateReceiver);
             mDeviceStateReceiver = newDeviceStateReceiver;
+            receiverGeneration = generation;
         });
     }
 
