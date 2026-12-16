@@ -1377,25 +1377,36 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
      * connected; before the first report the UI shows "—" rather than fabricated
      * values. Callbacks arrive on a library thread, so hop to the main thread.
      */
-    private val byteCountListener = VpnStatus.ByteCountListener { inBytes, outBytes, diffIn, diffOut ->
-        mainHandler.post {
-            downloadSpeed = String.format("%.1f Mbps", diffIn * 8 / 1_000_000.0)
-            uploadSpeed = String.format("%.1f Mbps", diffOut * 8 / 1_000_000.0)
-            totalSessionMb = ((inBytes + outBytes) / (1024f * 1024f)).coerceAtLeast(0f)
-        }
-    }
+    private val trafficMeter = com.payaq.opengatevpn.data.quality.TrafficMeter()
+    private var trafficEpoch = 0L
+    private var liveTrafficListener: VpnStatus.LiveTrafficListener? = null
 
     private fun startTelemetry() {
-        telemetryJob?.cancel()
-        // addByteCountListener replays the last counters immediately on registration.
-        VpnStatus.addByteCountListener(byteCountListener)
+        stopTelemetry()
+        val epoch = trafficEpoch
+        val listener = VpnStatus.LiveTrafficListener { generation, received, sent, timestamp ->
+            mainHandler.post {
+                if (epoch != trafficEpoch || connectionState != ConnectionState.CONNECTED ||
+                    !VpnStatus.isSmartGateGeneration(generation)) return@post
+                val reading = trafficMeter.sample(received, sent, timestamp) ?: return@post
+                downloadSpeed = reading.downloadMbps?.let { String.format(java.util.Locale.ROOT, "%.1f Mbps", it) } ?: "— Mbps"
+                uploadSpeed = reading.uploadMbps?.let { String.format(java.util.Locale.ROOT, "%.1f Mbps", it) } ?: "— Mbps"
+                totalSessionMb = reading.totalMiB.toFloat()
+            }
+        }
+        liveTrafficListener = listener
+        VpnStatus.addLiveTrafficListener(listener)
     }
 
     private fun stopTelemetry() {
-        VpnStatus.removeByteCountListener(byteCountListener)
+        trafficEpoch++
+        liveTrafficListener?.let { VpnStatus.removeLiveTrafficListener(it) }
+        liveTrafficListener = null
+        trafficMeter.reset()
         telemetryJob?.cancel()
         uploadSpeed = "— Mbps"
         downloadSpeed = "— Mbps"
+        totalSessionMb = 0f
     }
 
     companion object {
