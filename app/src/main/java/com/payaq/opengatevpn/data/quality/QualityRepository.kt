@@ -314,6 +314,8 @@ class QualityRepository(private val context: Context) {
                     j.getString("log"), j.getString("operator"), j.getString("message"), config)
             } catch (_: Exception) { null }
         }
-        CachedDirectory(servers, rows.minOfOrNull { it.fetchedAt } ?: 0L)
+        // Old cache rows must satisfy the current policy, not just the policy at fetch time.
+        val valid = validate(servers)
+        CachedDirectory(valid, if (valid.isEmpty()) 0L else rows.minOfOrNull { it.fetchedAt } ?: 0L)
     }
 }
