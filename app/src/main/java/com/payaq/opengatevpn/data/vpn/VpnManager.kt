@@ -110,7 +110,7 @@ class VpnManager(private val context: Context) {
         return try {
             context.startService(Intent(context, OpenVPNService::class.java).apply {
                 action = OpenVPNService.RESUME_VPN
-                putExtra(OpenVPNService.EXTRA_PROFILEUUID, generation)
+                putExtra(de.blinkt.openvpn.VpnProfile.EXTRA_PROFILEUUID, generation)
             })
             true
         } catch (_: Exception) { false }
