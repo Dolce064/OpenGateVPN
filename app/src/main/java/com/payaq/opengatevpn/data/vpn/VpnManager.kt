@@ -75,7 +75,7 @@ class VpnManager(private val context: Context) {
 
         } catch (e: Exception) {
             VpnStatus.invalidateSmartGateGeneration()
-            Log.e(TAG, "startVpn failed to parse/launch config", e)
+            Log.e(TAG, "startVpn failed: " + e.javaClass.simpleName)
             false
         }
     }
@@ -100,9 +100,21 @@ class VpnManager(private val context: Context) {
         }
     }
 
+    fun resumeNotificationPause(): Boolean {
+        val generation = VpnStatus.getSmartGateGeneration() ?: return false
+        return try {
+            context.startService(Intent(context, OpenVPNService::class.java).apply {
+                action = OpenVPNService.RESUME_VPN
+                putExtra(OpenVPNService.EXTRA_PROFILEUUID, generation)
+            })
+            true
+        } catch (_: Exception) { false }
+    }
+
     fun clearActiveConfig() {
         VpnStatus.invalidateSmartGateGeneration()
         activeConfig = null
+        attemptTicket = null
     }
 
     /** Tears down the tunnel but remembers its config so resume can restart it. */
