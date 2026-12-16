@@ -334,6 +334,7 @@ public class OpenVPNService extends VpnService implements StateListener, Callbac
         unregisterDeviceStateReceiver(mDeviceStateReceiver);
         mDeviceStateReceiver = null;
         ProfileManager.setConntectedVpnProfileDisconnected(this);
+        getSharedPreferences("smartgate_recovery", MODE_PRIVATE).edit().remove("in_flight").commit();
         mOpenVPNThread = null;
         if (!mStarting) {
             stopForeground(!mNotificationAlwaysVisible);
@@ -820,6 +821,7 @@ public class OpenVPNService extends VpnService implements StateListener, Callbac
         final String generation = VpnStatus.getSmartGateGeneration();
         VpnStatus.markStageNow(generation, "PREVIOUS_ENGINE_STOPPED");
         ownedGeneration = generation;
+        getSharedPreferences("smartgate_recovery", MODE_PRIVATE).edit().putBoolean("in_flight", true).commit();
         mProfile = vp;
         ProfileManager.setConnectedVpnProfile(this, vp);
         VpnStatus.setConnectedVPNProfile(vp.getUUIDString());
