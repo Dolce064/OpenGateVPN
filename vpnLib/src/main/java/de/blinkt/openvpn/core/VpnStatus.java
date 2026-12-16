@@ -259,8 +259,22 @@ public class VpnStatus {
     static synchronized void updatePauseForGeneration(String id, OpenVPNManagement.pauseReason reason) {
         if (isSmartGateGeneration(id)) updateStatePause(reason);
     }
+    public interface LiveTrafficListener {
+        void onSample(String generation, long received, long sent, long elapsedMs);
+    }
+    private static final Vector<LiveTrafficListener> liveTrafficListeners = new Vector<>();
+    public static synchronized void addLiveTrafficListener(LiveTrafficListener listener) {
+        if (!liveTrafficListeners.contains(listener)) liveTrafficListeners.add(listener);
+    }
+    public static synchronized void removeLiveTrafficListener(LiveTrafficListener listener) {
+        liveTrafficListeners.remove(listener);
+    }
     static synchronized void updateBytesForGeneration(String id, long in, long out) {
-        if (isSmartGateGeneration(id)) updateByteCount(in, out);
+        if (!isSmartGateGeneration(id)) return;
+        final long timestamp = android.os.SystemClock.elapsedRealtime();
+        for (LiveTrafficListener listener : liveTrafficListeners)
+            listener.onSample(id, in, out, timestamp);
+        updateByteCount(in, out);
     }
 
     public interface LogListener {
