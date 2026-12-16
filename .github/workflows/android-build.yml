@@ -38,7 +38,17 @@ jobs:
       - name: Build debug APK
         run: |
           chmod +x gradlew
-          ./gradlew --no-daemon --info --stacktrace testDebugUnitTest assembleDebug
+          for attempt in 1 2 3; do
+            if ./gradlew --no-daemon --info --stacktrace testDebugUnitTest assembleDebug > /tmp/build.log 2>&1; then
+              cat /tmp/build.log
+              exit 0
+            fi
+            cat /tmp/build.log
+            if ! grep -q 'HTTP 429' /tmp/build.log || [ "$attempt" = 3 ]; then
+              exit 1
+            fi
+            sleep $((attempt * 30))
+          done
       - name: Verify release signing fails without a key
         run: |
           if ./gradlew --no-daemon :app:requireReleaseSigning > /tmp/release-signing-check.log 2>&1; then
