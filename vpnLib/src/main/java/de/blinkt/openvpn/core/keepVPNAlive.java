@@ -41,20 +41,8 @@ public class keepVPNAlive extends JobService implements VpnStatus.StateListener 
 
     @Override
     public boolean onStartJob(JobParameters jobParameters) {
-        if (mLevel == ConnectionStatus.UNKNOWN_LEVEL || mLevel == ConnectionStatus.LEVEL_NOTCONNECTED) {
-            String vpnUUID = jobParameters.getExtras().getString(LaunchVPN.EXTRA_KEY);
-            VpnProfile vp = ProfileManager.get(this, vpnUUID);
-            if (vp == null) {
-                VpnStatus.logError("Keepalive service cannot find VPN");
-                unscheduleKeepVPNAliveJobService(this);
-                return false;
-            }
-            VPNLaunchHelper.startOpenVpn(vp, getApplicationContext(), "VPN keep alive Job", false);
-        } else {
-            VpnStatus.logDebug("Keepalive service called but VPN still connected.");
-        }
-
-        /* The job has finished */
+        // Legacy persisted jobs must not revive an expired directory profile.
+        unscheduleKeepVPNAliveJobService(this);
         return false;
     }
 
