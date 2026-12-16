@@ -129,6 +129,7 @@ public class OpenVPNService extends VpnService implements StateListener, Callbac
     private boolean mDisplayBytecount = false;
     private volatile boolean mStarting = false;
     private volatile long commandGeneration = 0;
+    private volatile String ownedGeneration;
     private volatile boolean destroyed = false;
     private Thread managementThread;
     private boolean mIsUserDisconnect = false;
@@ -616,7 +617,10 @@ public class OpenVPNService extends VpnService implements StateListener, Callbac
             mCommandHandler.post(() -> {
                 if (destroyed || command != commandGeneration) return;
                 if (stopCurrentEngine() && command == commandGeneration && !destroyed) endVpnService();
-                else VpnStatus.logError("VPN engine did not terminate within the stop deadline");
+                else if (command == commandGeneration && !destroyed) {
+                    VpnStatus.logError("VPN engine did not terminate within the stop deadline");
+                    VpnStatus.updateStateString("ENGINE_STOP_TIMEOUT", "", R.string.state_noprocess, ConnectionStatus.LEVEL_NOTCONNECTED);
+                }
             });
             return START_NOT_STICKY;
         }
@@ -814,6 +818,7 @@ public class OpenVPNService extends VpnService implements StateListener, Callbac
             VpnStatus.beginSmartGateGeneration(java.util.UUID.randomUUID().toString());
         final String generation = VpnStatus.getSmartGateGeneration();
         VpnStatus.markStageNow(generation, "PREVIOUS_ENGINE_STOPPED");
+        ownedGeneration = generation;
         mProfile = vp;
         ProfileManager.setConnectedVpnProfile(this, vp);
         VpnStatus.setConnectedVPNProfile(vp.getUUIDString());
@@ -974,6 +979,10 @@ public class OpenVPNService extends VpnService implements StateListener, Callbac
     public void onDestroy() {
         destroyed = true;
         ++commandGeneration;
+        if (VpnStatus.isSmartGateGeneration(ownedGeneration)) {
+            VpnStatus.invalidateSmartGateGeneration();
+            VpnStatus.updateStateString("SERVICE_DESTROYED", "", R.string.state_noprocess, ConnectionStatus.LEVEL_NOTCONNECTED);
+        }
         synchronized (mProcessLock) {
             if (mProcessThread != null && mManagement != null) {
                 mManagement.stopVPN(true);
