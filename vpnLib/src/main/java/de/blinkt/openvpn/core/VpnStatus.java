@@ -224,10 +224,12 @@ public class VpnStatus {
     // their originating UUID; stale producers cannot publish to the shared state bus.
     private static final ConnectionGeneration smartGateGeneration = new ConnectionGeneration();
     private static String lastEventGeneration;
+    private static long directoryFetchedAt;
     private static final java.util.LinkedHashMap<String, Long> stageTimes = new java.util.LinkedHashMap<>();
     public static synchronized void beginSmartGateGeneration(String id) {
         smartGateGeneration.begin(id);
         stageTimes.clear();
+        directoryFetchedAt = 0L;
         // Clear previous state without replaying it as a new attempt.
         mLastLevel = ConnectionStatus.LEVEL_NOTCONNECTED;
         mLaststate = "NOPROCESS";
@@ -247,6 +249,13 @@ public class VpnStatus {
     public static synchronized java.util.Map<String, Long> getStageTimes(String id) {
         return isSmartGateGeneration(id) ? new java.util.LinkedHashMap<>(stageTimes)
             : java.util.Collections.emptyMap();
+    }
+    public static synchronized void setDirectoryFetchedAt(String id, long time) {
+        if (isSmartGateGeneration(id)) directoryFetchedAt = time;
+    }
+    public static synchronized boolean canResumeDirectoryProfile(String id, long now) {
+        return isSmartGateGeneration(id) && directoryFetchedAt > 0L && now >= directoryFetchedAt
+                && now - directoryFetchedAt < 24L * 60L * 60L * 1000L;
     }
     public static synchronized String getSmartGateGeneration() {
         return smartGateGeneration.current();
