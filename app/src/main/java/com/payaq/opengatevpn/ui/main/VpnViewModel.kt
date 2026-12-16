@@ -472,6 +472,10 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
     var totalSessionMb by mutableFloatStateOf(0f)
         private set
 
+    // Must exist before any startup coroutine can call transitionTo/stopTelemetry.
+    private val trafficMeter = com.payaq.opengatevpn.data.quality.TrafficMeter()
+    private var trafficEpoch = 0L
+    private var liveTrafficListener: VpnStatus.LiveTrafficListener? = null
     private var telemetryJob: Job? = null
     private val mainHandler = Handler(Looper.getMainLooper())
     private var connectionWatchdogJob: Job? = null
@@ -543,27 +547,6 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
         override fun setConnectedVPN(uuid: String?) {}
     }
 
-    init {
-        Diagnostics.installCrashRecorder(appContext)
-        val recovery = appContext.getSharedPreferences("smartgate_recovery", android.content.Context.MODE_PRIVATE)
-        if (VpnStatus.getSmartGateGeneration() == null && recovery.getBoolean("in_flight", false)) {
-            recovery.edit().remove("in_flight").apply()
-            addLog("RECOVERY", "Prior VPN process did not confirm shutdown. No old connection restored; reconnect explicitly.")
-        }
-        if (Diagnostics.lastCrash(appContext) != null)
-            addLog("SYSTEM", "Previous app crash recorded. Export diagnostics to inspect it.")
-        try {
-            networkManager.registerNetworkCallback(NetworkRequest.Builder()
-                .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
-                .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN).build(), networkCallback)
-            networkRegistered = true
-        } catch (_: Exception) { }
-        VpnStatus.addStateListener(vpnStateListener)
-        viewModelScope.launch {
-            try { quality.prune() } catch (e: CancellationException) { throw e } catch (_: Exception) { }
-        }
-        loadServers()
-    }
 
     override fun onCleared() {
         VpnStatus.removeStateListener(vpnStateListener)
@@ -1479,9 +1462,6 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
      * Receives live timestamped cumulative counters from the library. The first
      * sample sets a baseline; rates require two valid samples of the same generation.
      */
-    private val trafficMeter = com.payaq.opengatevpn.data.quality.TrafficMeter()
-    private var trafficEpoch = 0L
-    private var liveTrafficListener: VpnStatus.LiveTrafficListener? = null
 
     private fun startTelemetry() {
         stopTelemetry()
@@ -1509,6 +1489,29 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
         uploadSpeed = "— Mbps"
         downloadSpeed = "— Mbps"
         totalSessionMb = 0f
+    }
+
+    // Keep startup last: Main.immediate may execute loadServers synchronously.
+    init {
+        Diagnostics.installCrashRecorder(appContext)
+        val recovery = appContext.getSharedPreferences("smartgate_recovery", android.content.Context.MODE_PRIVATE)
+        if (VpnStatus.getSmartGateGeneration() == null && recovery.getBoolean("in_flight", false)) {
+            recovery.edit().remove("in_flight").apply()
+            addLog("RECOVERY", "Prior VPN process did not confirm shutdown. No old connection restored; reconnect explicitly.")
+        }
+        if (Diagnostics.lastCrash(appContext) != null)
+            addLog("SYSTEM", "Previous app crash recorded. Export diagnostics to inspect it.")
+        try {
+            networkManager.registerNetworkCallback(NetworkRequest.Builder()
+                .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN).build(), networkCallback)
+            networkRegistered = true
+        } catch (_: Exception) { }
+        VpnStatus.addStateListener(vpnStateListener)
+        viewModelScope.launch {
+            try { quality.prune() } catch (e: CancellationException) { throw e } catch (_: Exception) { }
+        }
+        loadServers()
     }
 
     companion object {
