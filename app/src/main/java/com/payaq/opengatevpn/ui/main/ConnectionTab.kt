@@ -166,7 +166,8 @@ fun ConnectionTabContent(
         ) {
             TelemetryBar(
                 uploadSpeed = viewModel.uploadSpeed,
-                downloadSpeed = viewModel.downloadSpeed
+                downloadSpeed = viewModel.downloadSpeed,
+                totalMiB = viewModel.totalSessionMb
             )
         }
 
@@ -662,7 +663,7 @@ private fun ConnectionTimer(
 // ── Telemetry Bar ───────────────────────────────────────────────────────────────
 
 @Composable
-private fun TelemetryBar(uploadSpeed: String, downloadSpeed: String) {
+private fun TelemetryBar(uploadSpeed: String, downloadSpeed: String, totalMiB: Float) {
     Row(
         modifier = Modifier.fillMaxWidth(),
         horizontalArrangement = Arrangement.Center,
@@ -678,6 +679,8 @@ private fun TelemetryBar(uploadSpeed: String, downloadSpeed: String) {
         )
         Spacer(modifier = Modifier.width(24.dp))
         TelemetryStat(label = "DOWN", value = downloadSpeed)
+        Spacer(modifier = Modifier.width(16.dp))
+        TelemetryStat(label = "TOTAL", value = String.format(java.util.Locale.ROOT, "%.1f MiB", totalMiB))
     }
 }
 
