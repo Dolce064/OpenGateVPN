@@ -168,7 +168,7 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
             failConnection("Server list expired", "Refresh the directory before connecting.", "No expired config launched.")
             return false
         }
-        if (!vpnManager.startVpn(config, selectedServer?.let(ConfigIdentity::key))) {
+        if (!vpnManager.startVpn(config, selectedServer?.let(ConfigIdentity::key), directoryFetchedAt)) {
             launchPending = false
             onLaunchFailed()
             return false
@@ -770,6 +770,10 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
      * string matching is used only to classify which error message to display.
      */
     fun updateVpnStatus(state: String?, logMessage: String?, level: ConnectionStatus?) {
+        if (state == "RESUME_EXPIRED") {
+            failConnection("Resume expired", "Refresh the directory and connect again.", "Expired engine profile was not resumed.")
+            return
+        }
         if (state == "RECOVERY_REQUIRED") {
             stopRequested("Previous process ended; reconnect with a fresh directory", false)
             return
@@ -1404,7 +1408,7 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
         attemptStartedMs = SystemClock.elapsedRealtime()
-        if (!vpnManager.resumeVpn(bestServerConfig, selectedServer?.let(ConfigIdentity::key))) {
+        if (!vpnManager.resumeVpn(bestServerConfig, selectedServer?.let(ConfigIdentity::key), directoryFetchedAt)) {
             // No stored session survived (e.g., process death) — fail honestly now
             // instead of showing RECONNECTING until the watchdog fires.
             failConnection(
