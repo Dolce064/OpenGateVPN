@@ -27,11 +27,11 @@ class VpnManager(private val context: Context) {
      * @return true if the launch was initiated, false if config parsing/launch failed
      * (callers must surface that immediately instead of waiting on the watchdog).
      */
-    fun startVpn(base64ConfigString: String): Boolean {
+    fun startVpn(base64ConfigString: String, configKey: String? = null): Boolean {
         return try {
             activeConfig = base64ConfigString
             attemptTicket = AttemptTicket(base64ConfigString, android.os.SystemClock.elapsedRealtime(),
-                System.currentTimeMillis(), NetworkQuality.snapshot(context))
+                System.currentTimeMillis(), NetworkQuality.snapshot(context), configKey = configKey)
             require(ConfigIdentity.valid(base64ConfigString)) { "Invalid VPN configuration" }
 
             val decodedBytes = Base64.decode(base64ConfigString, Base64.DEFAULT)
@@ -111,10 +111,10 @@ class VpnManager(private val context: Context) {
      * @return false when there is no stored session to resume — the caller must fail
      * fast ("session expired") instead of showing RECONNECTING until the watchdog.
      */
-    fun resumeVpn(fallbackConfig: String? = null): Boolean {
+    fun resumeVpn(fallbackConfig: String? = null, configKey: String? = null): Boolean {
         val configToResume = activeConfig ?: fallbackConfig
         return if (configToResume != null) {
-            startVpn(configToResume)
+            startVpn(configToResume, configKey.takeIf { configToResume == fallbackConfig })
         } else {
             Log.w(TAG, "resumeVpn called with no stored or fallback config")
             false
