@@ -545,6 +545,11 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
 
     init {
         Diagnostics.installCrashRecorder(appContext)
+        val recovery = appContext.getSharedPreferences("smartgate_recovery", android.content.Context.MODE_PRIVATE)
+        if (VpnStatus.getSmartGateGeneration() == null && recovery.getBoolean("in_flight", false)) {
+            recovery.edit().remove("in_flight").apply()
+            addLog("RECOVERY", "Prior VPN process did not confirm shutdown. No old connection restored; reconnect explicitly.")
+        }
         if (Diagnostics.lastCrash(appContext) != null)
             addLog("SYSTEM", "Previous app crash recorded. Export diagnostics to inspect it.")
         try {
