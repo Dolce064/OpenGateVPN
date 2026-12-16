@@ -35,7 +35,7 @@ import org.json.JSONObject
 
 data class NetworkSnapshot(val network: Network?, val type: String, val validated: Boolean)
 data class AttemptTicket(val config: String, val startedMs: Long, val wallMs: Long, val network: NetworkSnapshot,
-    val generation: String? = null, val selfRouted: Boolean = false) {
+    val generation: String? = null, val selfRouted: Boolean = false, val configKey: String? = null) {
     fun elapsed() = SystemClock.elapsedRealtime() - startedMs
 }
 data class ProbeResult(val result: String, val reason: String, val dnsMs: Long? = null, val httpsMs: Long? = null)
@@ -238,17 +238,24 @@ object ConfigIdentity {
     } catch (_: Exception) { false }
 }
 
+data class CachedDirectory(val servers: List<VpnServer>, val fetchedAt: Long)
+
 class QualityRepository(private val context: Context) {
     private val store get() = QualityDb.get(context).store()
     private val validatedKeys = mutableSetOf<String>()
-    suspend fun record(key: String, ticket: AttemptTicket, result: String, reason: String, elapsed: Long) =
+    suspend fun record(key: String, ticket: AttemptTicket, result: String, reason: String, elapsed: Long, occurredAt: Long) =
         withContext(Dispatchers.IO) {
             store.add(QualityDb.Attempt().apply {
                 configKey = key; network = ticket.network.type; this.result = result
-                this.reason = reason; timeMs = ticket.wallMs; elapsedMs = elapsed
+                this.reason = reason; timeMs = occurredAt; startedAt = ticket.wallMs; elapsedMs = elapsed
+                attemptId = ticket.generation.orEmpty()
             })
             store.prune(System.currentTimeMillis() - 14 * QualityRanker.DAY)
         }
+    suspend fun prune() = withContext(Dispatchers.IO) {
+        store.prune(System.currentTimeMillis() - 14 * QualityRanker.DAY)
+    }
+    suspend fun clearHistory() = withContext(Dispatchers.IO) { store.clearAttempts() }
     suspend fun rank(servers: List<VpnServer>, network: String): List<VpnServerDisplay> =
         withContext(Dispatchers.Default) {
             val now = System.currentTimeMillis()
@@ -272,7 +279,7 @@ class QualityRepository(private val context: Context) {
     suspend fun validate(servers: List<VpnServer>): List<VpnServer> = withContext(Dispatchers.IO) {
         // Config identity includes the exact decoded configuration hash. Cache only
         // positive validation for configs already accepted in this process.
-        servers.distinctBy { ConfigIdentity.key(it) }.filter { server ->
+        DirectoryPolicy.validPerIp(servers.distinctBy { ConfigIdentity.key(it) }, valid = { server ->
             val key = ConfigIdentity.key(server)
             synchronized(validatedKeys) { key in validatedKeys } ||
                 ConfigIdentity.valid(server.openVpnConfigDataBase64).also { valid ->
@@ -281,7 +288,7 @@ class QualityRepository(private val context: Context) {
                         validatedKeys.add(key)
                     }
                 }
-        }
+        }, ip = { it.ip }, score = { it.score })
     }
     suspend fun cache(servers: List<VpnServer>) = withContext(Dispatchers.IO) {
         val now = System.currentTimeMillis()
@@ -301,18 +308,21 @@ class QualityRepository(private val context: Context) {
             key = ConfigIdentity.key(s); data = s.openVpnConfigDataBase64
         } }
         if (rows.isNotEmpty()) store.replace(rows, configs)
+        now
     }
-    suspend fun cached(): List<VpnServer> = withContext(Dispatchers.IO) {
-        val configs = store.configs().associateBy { it.key }
-        store.servers().mapNotNull { row ->
+    suspend fun cached(): CachedDirectory = withContext(Dispatchers.IO) {
+        val now = System.currentTimeMillis()
+        val rows = store.cachedRows().filter { DirectoryPolicy.usable(it.fetchedAt, now) }
+        val servers = rows.mapNotNull { row ->
             try {
                 val j = JSONObject(row.metadata)
-                val config = configs[row.key]?.data ?: return@mapNotNull null
+                val config = row.data
                 VpnServer(j.getString("host"), j.getString("ip"), j.getLong("score"),
                     j.getInt("ping"), j.getLong("speed"), j.getString("country"), j.getString("code"),
                     j.getLong("sessions"), j.getLong("uptime"), j.getLong("users"), j.getLong("traffic"),
                     j.getString("log"), j.getString("operator"), j.getString("message"), config)
             } catch (_: Exception) { null }
         }
+        CachedDirectory(validate(servers), rows.minOfOrNull { it.fetchedAt } ?: 0L)
     }
 }
