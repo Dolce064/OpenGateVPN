@@ -490,6 +490,8 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
     /** Delayed launch of a switched-to gateway; cancelled if the user acts first. */
     private var switchLaunchJob: Job? = null
     private var reconciledWithRunningService = false
+    private var notificationPaused = false
+    private var notificationResuming = false
 
     var pausedElapsedSeconds by mutableLongStateOf(0L)
         private set
@@ -664,6 +666,8 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
 
     /** Terminal failure: kill the process, surface honest diagnostics, stop everything. */
     private fun failConnection(headline: String, detail: String, logLine: String) {
+        notificationPaused = false
+        notificationResuming = false
         finishFailed(headline, false)
         launchPending = false
         pendingConfig = null
@@ -766,6 +770,59 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
      * string matching is used only to classify which error message to display.
      */
     fun updateVpnStatus(state: String?, logMessage: String?, level: ConnectionStatus?) {
+        if (state == "RECOVERY_REQUIRED") {
+            stopRequested("Previous process ended; reconnect with a fresh directory", false)
+            return
+        }
+        if (state == "USERPAUSE") {
+            if (notificationPaused || connectionState !in listOf(ConnectionState.CONNECTED, ConnectionState.SEARCHING_NODES, ConnectionState.RECONNECTING)) return
+            notificationPaused = true
+            notificationResuming = false
+            connectionWatchdogJob?.cancel()
+            retryJob?.cancel()
+            switchLaunchJob?.cancel()
+            launchPending = false
+            endSession("Notification pause", false)
+            activeIntent = ConnectionIntent.PAUSE
+            pausedElapsedSeconds = if (connectionStartTime > 0) ((System.currentTimeMillis() - connectionStartTime) / 1000).coerceAtLeast(0L) else 0L
+            transitionTo(ConnectionState.PAUSED, "engine paused by notification")
+            statusLabel = "VPN PAUSED · TRAFFIC MAY BE BLOCKED"
+            vpnStatus = "Engine paused; normal internet not guaranteed"
+            addLog("PAUSED", "Notification paused the engine; no bypass is assumed.")
+            return
+        }
+        if (state == "USER_RESUME") {
+            if (!notificationPaused) return
+            notificationPaused = false
+            notificationResuming = true
+            activeIntent = ConnectionIntent.NONE
+            launchPending = false
+            transitionTo(ConnectionState.RECONNECTING, "engine resume requested")
+            vpnStatus = "Resuming existing VPN engine..."
+            connectionWatchdogJob?.cancel()
+            connectionWatchdogJob = viewModelScope.launch {
+                delay(10_000L)
+                if (notificationResuming) failConnection("Resume timeout", "VPN engine did not reconnect. Connect again.", "Notification resume expired; no automatic failover.")
+            }
+            return
+        }
+        if (notificationPaused || notificationResuming) {
+            if (level == ConnectionStatus.LEVEL_NOTCONNECTED && state !in listOf("USER_STOP", "USER_REVOKED")) {
+                notificationPaused = false
+                notificationResuming = false
+                failConnection("Paused VPN ended", "The VPN engine exited. Connect again.", "Paused or resuming engine stopped.")
+                return
+            }
+            if (notificationPaused && state !in listOf("USER_STOP", "USER_REVOKED", "ENGINE_STOP_TIMEOUT")) return
+            if (notificationResuming && level == ConnectionStatus.LEVEL_CONNECTED) {
+                notificationResuming = false
+                transitionTo(ConnectionState.CONNECTED, "existing engine resumed")
+                vpnStatus = "VPN resumed · internet unverified"
+                addLog("RESUME", "Existing engine resumed; no new attempt success credited.")
+                return
+            }
+            if (notificationResuming && state !in listOf("USER_STOP", "USER_REVOKED", "ENGINE_STOP_TIMEOUT")) return
+        }
         // Service-originated user stop/revoke must cancel the retry chain before any
         // following process-exit event. Do not send a second stop command.
         if (state == "USER_STOP" || state == "USER_REVOKED") {
@@ -1130,6 +1187,9 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
         }
 
         if (connectionState == ConnectionState.PAUSED) {
+            if (notificationPaused) vpnManager.stopVpn()
+            notificationPaused = false
+            notificationResuming = false
             activeIntent = ConnectionIntent.NONE
             pausedElapsedSeconds = 0L
             connectionStartTime = 0L
@@ -1160,6 +1220,7 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
 
+        notificationResuming = false
         val previousIp = selectedServer?.ip ?: "?"
         vpnManager.takeAttempt()?.let { recordResult(it, "UNKNOWN", "User switched servers", it.elapsed()) }
         endSession("User switched servers", false)
@@ -1241,6 +1302,8 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
             // A stored pause session is about to be replaced — clear it cleanly.
             vpnManager.stopVpn()
         }
+        notificationPaused = false
+        notificationResuming = false
 
         retryJob?.cancel()
         switchLaunchJob?.cancel()
@@ -1302,15 +1365,24 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
         if (connectionStartTime > 0L) {
             pausedElapsedSeconds = (System.currentTimeMillis() - connectionStartTime) / 1000
         }
-        vpnManager.pauseVpn()
+        if (!vpnManager.pauseVpn()) {
+            failConnection("Pause failed", "Unable to request VPN stop.", "Pause command failed.")
+            return
+        }
         transitionTo(ConnectionState.PAUSED, "user pause")
-        vpnStatus = "Paused (Normal Internet Active)"
-        addLog("PAUSED", "Tunnel paused. Local traffic bypasses VPN.")
+        vpnStatus = "Pause requested · tunnel stopping"
+        addLog("PAUSED", "Tunnel stop requested. Android lockdown or network conditions may block traffic.")
     }
 
     fun onResumeClicked() {
         if (connectionState != ConnectionState.PAUSED) {
             logIgnored("resume")
+            return
+        }
+        if (notificationPaused) {
+            if (!DirectoryPolicy.usable(directoryFetchedAt, System.currentTimeMillis()) || !vpnManager.resumeNotificationPause()) {
+                failConnection("Resume unavailable", "Refresh the directory and connect again.", "Notification resume rejected.")
+            }
             return
         }
         retryJob?.cancel()
@@ -1331,6 +1403,7 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
             failConnection("Server list expired", "Refresh the directory before resuming.", "Expired cached profile not resumed.")
             return
         }
+        attemptStartedMs = SystemClock.elapsedRealtime()
         if (!vpnManager.resumeVpn(bestServerConfig, selectedServer?.let(ConfigIdentity::key))) {
             // No stored session survived (e.g., process death) — fail honestly now
             // instead of showing RECONNECTING until the watchdog fires.
@@ -1358,6 +1431,8 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private fun stopRequested(reason: String, dispatchStop: Boolean) {
+        notificationPaused = false
+        notificationResuming = false
         retryJob?.cancel()
         switchLaunchJob?.cancel()
         connectionWatchdogJob?.cancel()
