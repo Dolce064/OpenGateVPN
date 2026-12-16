@@ -147,6 +147,7 @@ public class OpenVpnManagementThread implements Runnable, OpenVPNManagement {
         try {
             // Wait for a client to connect
             mSocket = mServerSocket.accept();
+            VpnStatus.markStageNow(generation, "MANAGEMENT_READY");
             InputStream instream = mSocket.getInputStream();
 
 
@@ -615,7 +616,9 @@ public class OpenVpnManagementThread implements Runnable, OpenVPNManagement {
 
             return false;
         }
+        VpnStatus.markStageNow(generation, "TUN_START");
         ParcelFileDescriptor pfd = mOpenVPNService.openTun();
+        VpnStatus.markStageNow(generation, pfd != null ? "TUN_READY" : "TUN_FAILED");
 
         String cmd = String.format("needok '%s' %s\n", needed, "ok");
         return sendCommandWithFd(cmd, pfd);
