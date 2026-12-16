@@ -1,7 +1,7 @@
 name: Android debug APK
 on:
   push:
-    branches: [smartgate-v0.5-rc.1]
+    branches: [smartgate-v0.5-rc.2]
   workflow_dispatch:
 concurrency:
   group: android-build-${{ github.ref }}
@@ -59,6 +59,6 @@ jobs:
           grep -F 'Release signing requires a valid local keystore.properties and keystore file.' /tmp/release-signing-check.log
       - uses: actions/upload-artifact@v4
         with:
-          name: SmartGateVPN-v0.5-RC.1-debug
+          name: SmartGateVPN-v0.5-RC.2-debug
           path: app/build/outputs/apk/debug/*.apk
           if-no-files-found: error
