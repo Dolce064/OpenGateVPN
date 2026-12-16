@@ -27,7 +27,7 @@ class VpnManager(private val context: Context) {
      * @return true if the launch was initiated, false if config parsing/launch failed
      * (callers must surface that immediately instead of waiting on the watchdog).
      */
-    fun startVpn(base64ConfigString: String, configKey: String? = null): Boolean {
+    fun startVpn(base64ConfigString: String, configKey: String? = null, fetchedAt: Long = 0L): Boolean {
         return try {
             activeConfig = base64ConfigString
             attemptTicket = AttemptTicket(base64ConfigString, android.os.SystemClock.elapsedRealtime(),
@@ -65,6 +65,7 @@ class VpnManager(private val context: Context) {
             setTemporaryProfile(context, profile)
             val savedAt = android.os.SystemClock.elapsedRealtime()
             VpnStatus.beginSmartGateGeneration(profile.uuidString)
+            VpnStatus.setDirectoryFetchedAt(profile.uuidString, fetchedAt)
             attemptTicket?.let { VpnStatus.markStage(profile.uuidString, "ATTEMPT_START", it.startedMs) }
             VpnStatus.markStage(profile.uuidString, "VALIDATED", validatedAt)
             VpnStatus.markStage(profile.uuidString, "PROFILE_PARSED", parsedAt)
@@ -131,10 +132,10 @@ class VpnManager(private val context: Context) {
      * @return false when there is no stored session to resume — the caller must fail
      * fast ("session expired") instead of showing RECONNECTING until the watchdog.
      */
-    fun resumeVpn(fallbackConfig: String? = null, configKey: String? = null): Boolean {
+    fun resumeVpn(fallbackConfig: String? = null, configKey: String? = null, fetchedAt: Long = 0L): Boolean {
         val configToResume = activeConfig ?: fallbackConfig
         return if (configToResume != null) {
-            startVpn(configToResume, configKey.takeIf { configToResume == fallbackConfig })
+            startVpn(configToResume, configKey.takeIf { configToResume == fallbackConfig }, fetchedAt)
         } else {
             Log.w(TAG, "resumeVpn called with no stored or fallback config")
             false
