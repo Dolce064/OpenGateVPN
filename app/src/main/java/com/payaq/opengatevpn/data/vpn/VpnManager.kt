@@ -18,6 +18,7 @@ import com.payaq.opengatevpn.data.quality.ConfigIdentity
 class VpnManager(private val context: Context) {
 
     private var activeConfig: String? = null
+    private var activeFetchedAt = 0L
     private var attemptTicket: AttemptTicket? = null
 
     fun takeAttempt(): AttemptTicket? = attemptTicket.also { attemptTicket = null }
@@ -29,7 +30,9 @@ class VpnManager(private val context: Context) {
      */
     fun startVpn(base64ConfigString: String, configKey: String? = null, fetchedAt: Long = 0L): Boolean {
         return try {
+            require(com.payaq.opengatevpn.data.quality.DirectoryPolicy.usable(fetchedAt, System.currentTimeMillis())) { "Expired directory" }
             activeConfig = base64ConfigString
+            activeFetchedAt = fetchedAt
             attemptTicket = AttemptTicket(base64ConfigString, android.os.SystemClock.elapsedRealtime(),
                 System.currentTimeMillis(), NetworkQuality.snapshot(context), configKey = configKey)
             require(ConfigIdentity.valid(base64ConfigString)) { "Invalid VPN configuration" }
@@ -93,6 +96,7 @@ class VpnManager(private val context: Context) {
             context.startService(disconnectIntent)
 
             activeConfig = null
+            activeFetchedAt = 0L
             attemptTicket = null
             true
         } catch (e: Exception) {
@@ -115,15 +119,20 @@ class VpnManager(private val context: Context) {
     fun clearActiveConfig() {
         VpnStatus.invalidateSmartGateGeneration()
         activeConfig = null
+        activeFetchedAt = 0L
         attemptTicket = null
     }
 
     /** Tears down the tunnel but remembers its config so resume can restart it. */
     fun pauseVpn(): Boolean {
         val lastRunning = activeConfig
+        val lastFetchedAt = activeFetchedAt
         val stopped = stopVpn()
         // Keep memory of activeConfig so resume knows which one to restart
-        activeConfig = lastRunning
+        if (stopped) {
+            activeConfig = lastRunning
+            activeFetchedAt = lastFetchedAt
+        }
         return stopped
     }
 
@@ -134,8 +143,9 @@ class VpnManager(private val context: Context) {
      */
     fun resumeVpn(fallbackConfig: String? = null, configKey: String? = null, fetchedAt: Long = 0L): Boolean {
         val configToResume = activeConfig ?: fallbackConfig
+        val originalFetchedAt = if (activeConfig != null) activeFetchedAt else fetchedAt
         return if (configToResume != null) {
-            startVpn(configToResume, configKey.takeIf { configToResume == fallbackConfig }, fetchedAt)
+            startVpn(configToResume, configKey.takeIf { configToResume == fallbackConfig }, originalFetchedAt)
         } else {
             Log.w(TAG, "resumeVpn called with no stored or fallback config")
             false
