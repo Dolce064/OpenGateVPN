@@ -49,8 +49,9 @@ object QualityRanker {
         val speedPoints = median(latency)?.let { 1.0 / (1.0 + it / 3000.0) } ?: 0.5
         val mostRelevant = localLatest ?: last
         val age = (now - mostRelevant.timeMs).coerceAtLeast(0)
-        val localHandshake = handshake?.takeIf { it.network == network && network != "UNKNOWN" }
-        val newerHandshake = localHandshake != null && localHandshake.timeMs > mostRelevant.timeMs && now - localHandshake.timeMs <= DAY
+        val localHandshake = observations.filter { it.result == "TUNNEL_ONLY" && network != "UNKNOWN" && it.network == network }
+            .maxByOrNull { it.timeMs }
+        val newerHandshake = localHandshake != null && (localLatest == null || localHandshake.timeMs > localLatest.timeMs) && now - localHandshake.timeMs <= DAY
         val failedUntil = if (localLatest?.result == "FAILURE" && !newerHandshake) localLatest.timeMs + RetryPolicy.COOLDOWN_MS else 0L
         val failed = now < failedUntil
         val state = when {
